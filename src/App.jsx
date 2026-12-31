@@ -101,6 +101,13 @@ const DEFAULT_BADGES = [
 
 const DEFAULT_VERSIONS = [
   {
+    id: 'v-init-4',
+    version: 'v1.3.1',
+    type: 'Patch',
+    note: '例行 Patch 版本更新，同步套件與預設版本號至 v1.3.1',
+    date: '2026-12-31',
+  },
+  {
     id: 'v-init-3',
     version: 'v1.3.0',
     type: 'Minor',
@@ -610,7 +617,7 @@ export default function App() {
     ? 'bg-[#171918] border-[#39423D] text-[#E6E2DC] placeholder-[#6B736E] focus:border-[#6B8E7B]'
     : 'bg-[#FAF8F4] border-[#DCD6C9] text-[#2D312E] placeholder-[#9BA09B] focus:border-[#6B8E7B]';
 
-  const latestVersion = versions[0]?.version || 'v1.3.0';
+  const latestVersion = versions[0]?.version || 'v1.3.1';
 
   const navItems = [
     { id: 'today', label: '今日打卡', icon: CheckCircle2 },
