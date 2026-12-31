@@ -1,0 +1,18 @@
+{
+  "name": "微習慣飛輪 | 每天小一點，飛輪不斷電",
+  "short_name": "微習慣飛輪",
+  "description": "以低阻力雙軌打卡、不連斷兩天與溫柔護盾機制，陪你養成每天微習慣。",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F5F2EB",
+  "theme_color": "#6B8E7B",
+  "lang": "zh-TW",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

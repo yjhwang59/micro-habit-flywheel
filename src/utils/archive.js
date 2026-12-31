@@ -1,11 +1,23 @@
 // ==========================================
-// 每日打卡紀錄存檔、備份匯出與匯入工具
+// 每日打卡紀錄存檔、JSON 備份匯出／還原與 CSV 匯出工具（V2 相容 V1）
 // ==========================================
+import {
+  deriveRecordsFromLogs,
+  migrateBadgesArray,
+  migrateHabitsArray,
+  migrateLogsAndExtractRecords,
+  migrateRedemptionsArray,
+  migrateRewardsArray,
+  migrateUserMeta,
+  migrateVersionsArray,
+  normalizeWakeTime,
+} from './migration';
 
 const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const WEEKDAYS_ZH = ['週日', '週一', '週二', '週三', '週四', '週五', '週六'];
+const VALID_STATUSES = new Set(['standard', 'fallback', 'skipped', 'freeze_used']);
 
-export const BACKUP_SCHEMA_VERSION = 1;
+export const BACKUP_SCHEMA_VERSION = 2;
 
 export const dateToStr = (dateObj) => {
   const y = dateObj.getFullYear();
@@ -33,6 +45,13 @@ export const formatWeekday = (dateStr) => {
   return WEEKDAYS_ZH[parseDateStr(dateStr).getDay()] || '';
 };
 
+export const formatClockTime = (dateObj = new Date()) => {
+  const hh = String(dateObj.getHours()).padStart(2, '0');
+  const mm = String(dateObj.getMinutes()).padStart(2, '0');
+  const ss = String(dateObj.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+};
+
 export const formatSaveTime = (isoStr) => {
   if (!isoStr) return '';
   const d = new Date(isoStr);
@@ -47,6 +66,16 @@ export const formatSaveTime = (isoStr) => {
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${m}/${day} ${hh}:${mm}`;
+};
+
+export const formatRedeemDate = (isoOrDateStr) => {
+  if (!isoOrDateStr) return '';
+  if (DATE_KEY_RE.test(isoOrDateStr)) return isoOrDateStr;
+  const d = new Date(isoOrDateStr);
+  if (Number.isNaN(d.getTime())) return String(isoOrDateStr);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${dateToStr(d)} ${hh}:${mm}`;
 };
 
 // 安全讀寫 localStorage
@@ -66,28 +95,75 @@ export const saveState = (key, value) => {
   } catch (err) {
     return {
       ok: false,
-      error: err?.name === 'QuotaExceededError' ? '瀏覽器儲存空間已滿，建議先匯出 JSON 備份' : '無法寫入本機儲存空間',
+      error:
+        err?.name === 'QuotaExceededError'
+          ? '瀏覽器儲存空間已滿，建議先匯出 JSON 備份'
+          : '無法寫入本機儲存空間',
     };
   }
 };
 
-export const EMPTY_REFLECTION = { line1: '', line2: '', line3: '' };
+export const EMPTY_REFLECTION = {
+  line1: '',
+  line2: '',
+  line3: '',
+  touched: '',
+  wentWell: '',
+  tomorrowOneThing: '',
+};
 
 export const normalizeLogEntry = (raw) => {
-  const statuses =
+  const rawStatuses =
     raw && typeof raw.statuses === 'object' && raw.statuses !== null && !Array.isArray(raw.statuses)
-      ? { ...raw.statuses }
+      ? raw.statuses
       : {};
+  const statuses = {};
+  Object.entries(rawStatuses).forEach(([k, v]) => {
+    if (VALID_STATUSES.has(v)) {
+      statuses[k] = v;
+    }
+  });
+
+  const records =
+    raw && typeof raw.records === 'object' && raw.records !== null && !Array.isArray(raw.records)
+      ? { ...raw.records }
+      : {};
+
   const ref =
     raw && typeof raw.reflection === 'object' && raw.reflection !== null && !Array.isArray(raw.reflection)
       ? raw.reflection
       : {};
+
+  const line1 =
+    typeof ref.line1 === 'string'
+      ? ref.line1
+      : typeof ref.touched === 'string'
+      ? ref.touched
+      : '';
+  const line2 =
+    typeof ref.line2 === 'string'
+      ? ref.line2
+      : typeof ref.wentWell === 'string'
+      ? ref.wentWell
+      : '';
+  const line3 =
+    typeof ref.line3 === 'string'
+      ? ref.line3
+      : typeof ref.tomorrowOneThing === 'string'
+      ? ref.tomorrowOneThing
+      : '';
+
   return {
     statuses,
+    records,
     reflection: {
-      line1: typeof ref.line1 === 'string' ? ref.line1 : '',
-      line2: typeof ref.line2 === 'string' ? ref.line2 : '',
-      line3: typeof ref.line3 === 'string' ? ref.line3 : '',
+      line1,
+      line2,
+      line3,
+      touched: line1,
+      wentWell: line2,
+      tomorrowOneThing: line3,
+      updatedAt: typeof ref.updatedAt === 'string' ? ref.updatedAt : null,
     },
     updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : null,
     archivedAt: typeof raw?.archivedAt === 'string' ? raw.archivedAt : null,
@@ -95,16 +171,21 @@ export const normalizeLogEntry = (raw) => {
   };
 };
 
-export const hasReflectionText = (dayLog) => {
-  if (!dayLog?.reflection) return false;
-  const { line1 = '', line2 = '', line3 = '' } = dayLog.reflection;
-  return Boolean(line1.trim() || line2.trim() || line3.trim());
+export const countReflectionLines = (reflection) => {
+  if (!reflection) return 0;
+  let count = 0;
+  if ((reflection.line1 || reflection.touched || '').trim()) count += 1;
+  if ((reflection.line2 || reflection.wentWell || '').trim()) count += 1;
+  if ((reflection.line3 || reflection.tomorrowOneThing || '').trim()) count += 1;
+  return count;
 };
+
+export const hasReflectionText = (dayLog) => countReflectionLines(dayLog?.reflection) > 0;
 
 export const hasLogContent = (dayLog) => {
   if (!dayLog) return false;
   const statuses = dayLog.statuses || {};
-  const hasChecked = Object.values(statuses).some((s) => s === 'standard' || s === 'fallback');
+  const hasChecked = Object.values(statuses).some((s) => VALID_STATUSES.has(s));
   return hasChecked || hasReflectionText(dayLog) || Boolean(dayLog.archivedAt);
 };
 
@@ -115,11 +196,14 @@ export const isDayDirty = (dayLog) => {
   return dayLog.updatedAt > dayLog.archivedAt;
 };
 
+export const getHabitStandardXp = (h) => Number(h?.standardXp ?? h?.xpStandard ?? 0) || 0;
+export const getHabitFallbackXp = (h) => Number(h?.fallbackXp ?? h?.xpFallback ?? 0) || 0;
+
 export const computeDayXp = (dayLog, habits) => {
   const statuses = dayLog?.statuses || {};
-  return habits.reduce((sum, h) => {
-    if (statuses[h.id] === 'standard') return sum + (Number(h.xpStandard) || 0);
-    if (statuses[h.id] === 'fallback') return sum + (Number(h.xpFallback) || 0);
+  return (habits || []).reduce((sum, h) => {
+    if (statuses[h.id] === 'standard') return sum + getHabitStandardXp(h);
+    if (statuses[h.id] === 'fallback') return sum + getHabitFallbackXp(h);
     return sum;
   }, 0);
 };
@@ -137,7 +221,18 @@ const triggerDownload = (content, filename, mimeType) => {
   URL.revokeObjectURL(url);
 };
 
-export const buildBackupPayload = ({ logs, habits, rewards, badges, redemptions, wakeTarget, version }) => {
+// 建立完整 V2 JSON 備份結構（SPEC P0-5：micro-habit-backup-YYYY-MM-DD.json）
+export const buildBackupPayload = ({
+  userMeta,
+  logs,
+  habits,
+  rewards,
+  badges,
+  redemptions,
+  versions,
+  wakeTarget,
+  version,
+}) => {
   const cleanedLogs = {};
   Object.entries(logs || {}).forEach(([dateKey, entry]) => {
     if (DATE_KEY_RE.test(dateKey) && hasLogContent(entry)) {
@@ -145,27 +240,40 @@ export const buildBackupPayload = ({ logs, habits, rewards, badges, redemptions,
     }
   });
 
+  const normalizedWake = normalizeWakeTime(userMeta?.wakeTargetTime || wakeTarget, '05:40');
+  const { checkins, reflections } = deriveRecordsFromLogs(cleanedLogs, habits || []);
+
+  const metaToSave = migrateUserMeta(userMeta, normalizedWake, true);
+
   return {
     app: 'micro-habit-flywheel',
     schemaVersion: BACKUP_SCHEMA_VERSION,
-    version: version || 'v1.4.0',
+    version: version || 'v2.0.0',
     exportedAt: new Date().toISOString(),
     data: {
+      userMeta: metaToSave,
+      habits: habits || [],
       logs: cleanedLogs,
-      habits,
-      rewards,
-      badges,
-      redemptions,
-      wakeTarget,
+      checkins,
+      reflections,
+      rewards: rewards || [],
+      badges: badges || [],
+      redemptions: redemptions || [],
+      versions: versions || [],
+      wakeTarget: normalizedWake,
     },
   };
 };
 
 export const exportBackupJson = (state) => {
   const payload = buildBackupPayload(state);
-  const filename = `micro-habit-flywheel-backup-${todayStr()}.json`;
+  const filename = `micro-habit-backup-${todayStr()}.json`;
   triggerDownload(JSON.stringify(payload, null, 2), filename, 'application/json;charset=utf-8');
-  return { filename, dayCount: Object.keys(payload.data.logs).length };
+  return {
+    filename,
+    dayCount: Object.keys(payload.data.logs).length,
+    redemptionCount: payload.data.redemptions.length,
+  };
 };
 
 const escapeCsvCell = (value) => {
@@ -179,6 +287,8 @@ const escapeCsvCell = (value) => {
 const statusToLabel = (status) => {
   if (status === 'standard') return '標準版';
   if (status === 'fallback') return '降級版';
+  if (status === 'skipped') return '合理跳過';
+  if (status === 'freeze_used') return '飛輪護盾';
   return '未完成';
 };
 
@@ -187,10 +297,12 @@ export const exportLogsCsv = (logs, habits) => {
     .filter((k) => DATE_KEY_RE.test(k) && hasLogContent(logs[k]))
     .sort((a, b) => b.localeCompare(a));
 
+  const habitCols = Array.isArray(habits) ? habits : [];
+
   const headers = [
     '日期',
     '星期',
-    ...habits.map((h) => h.title),
+    ...habitCols.map((h) => (h.isActive === false ? `${h.title}(已封存)` : h.title)),
     '當日XP',
     '1.今天讓我心裡動一下的事',
     '2.做得還行的事',
@@ -201,7 +313,7 @@ export const exportLogsCsv = (logs, habits) => {
 
   const rows = dateKeys.map((dateKey) => {
     const entry = normalizeLogEntry(logs[dateKey]);
-    const dayXp = computeDayXp(entry, habits);
+    const dayXp = computeDayXp(entry, habitCols);
     const archiveStatus = entry.archivedAt
       ? isDayDirty(entry)
         ? '已存檔(有未存變更)'
@@ -211,7 +323,7 @@ export const exportLogsCsv = (logs, habits) => {
     return [
       dateKey,
       formatWeekday(dateKey),
-      ...habits.map((h) => statusToLabel(entry.statuses[h.id])),
+      ...habitCols.map((h) => statusToLabel(entry.statuses[h.id])),
       dayXp,
       entry.reflection.line1,
       entry.reflection.line2,
@@ -228,54 +340,92 @@ export const exportLogsCsv = (logs, habits) => {
   return { filename, dayCount: dateKeys.length };
 };
 
+// 解析並驗證備份 JSON（自動將 V1 / V1.4 / V2 格式遷移正規化至 V2，絕不破壞現有資料）
 export const parseBackupJson = (jsonText) => {
   let parsed;
   try {
     parsed = JSON.parse(jsonText);
   } catch {
-    return { ok: false, error: 'JSON 格式無效，請確認選擇正確的備份檔案。' };
+    return { ok: false, error: 'JSON 語法無效，請確認選擇正確的備份檔案。' };
   }
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { ok: false, error: '備份檔案內容結構不正確。' };
+    return { ok: false, error: '備份檔案內容結構不正確（需為 JSON 物件）。' };
   }
 
-  // 支援完整備份格式 { data: { logs, ... } } 或純 logs 物件 { "YYYY-MM-DD": {...} }
-  const isWrapped = parsed.data && typeof parsed.data === 'object' && parsed.data.logs;
-  const rawLogs = isWrapped ? parsed.data.logs : parsed.logs || parsed;
+  // 判斷是標準封裝備份 { app?, schemaVersion?, data: {...} } 或純日期 logs map
+  const hasWrappedData = parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data);
+  const dataNode = hasWrappedData ? parsed.data : parsed;
 
-  if (!rawLogs || typeof rawLogs !== 'object' || Array.isArray(rawLogs)) {
-    return { ok: false, error: '檔案中找不到有效的打卡紀錄資料。' };
+  const hasKnownBackupKeys =
+    hasWrappedData ||
+    parsed.app === 'micro-habit-flywheel' ||
+    'logs' in dataNode ||
+    'checkins' in dataNode ||
+    'habits' in dataNode ||
+    Object.keys(dataNode).some((k) => DATE_KEY_RE.test(k));
+
+  if (!hasKnownBackupKeys) {
+    return {
+      ok: false,
+      error: '此 JSON 檔案不包含微習慣飛輪的備份欄位（缺少 data / logs / habits），已取消匯入以保護現有資料。',
+    };
   }
 
-  const normalizedLogs = {};
-  Object.entries(rawLogs).forEach(([dateKey, entry]) => {
-    if (DATE_KEY_RE.test(dateKey) && entry && typeof entry === 'object') {
-      const norm = normalizeLogEntry(entry);
-      if (hasLogContent(norm)) {
-        normalizedLogs[dateKey] = norm;
-      }
-    }
-  });
+  const rawHabits = Array.isArray(dataNode.habits) && dataNode.habits.length > 0 ? dataNode.habits : null;
+  const migratedHabits = rawHabits ? migrateHabitsArray(rawHabits) : null;
+  const habitsForLogCalc = migratedHabits || migrateHabitsArray(null);
+
+  const rawLogsSource =
+    dataNode.logs && typeof dataNode.logs === 'object' && !Array.isArray(dataNode.logs)
+      ? dataNode.logs
+      : !hasWrappedData
+      ? dataNode
+      : {};
+
+  const { logs: normalizedLogs, checkins, reflections } = migrateLogsAndExtractRecords(
+    rawLogsSource,
+    habitsForLogCalc,
+    dataNode.checkins,
+    dataNode.reflections
+  );
 
   const dayCount = Object.keys(normalizedLogs).length;
-  if (dayCount === 0) {
-    return { ok: false, error: '檔案中沒有任何有效的每日打卡紀錄。' };
+
+  // 若為純日期 map 但完全沒有有效日期，視為格式不符
+  if (!hasWrappedData && dayCount === 0 && !rawHabits) {
+    return { ok: false, error: '檔案中找不到任何有效的打卡紀錄或設定資料。' };
   }
 
-  const extras = isWrapped
+  const extras = hasWrappedData
     ? {
-        habits: Array.isArray(parsed.data.habits) && parsed.data.habits.length > 0 ? parsed.data.habits : null,
-        rewards: Array.isArray(parsed.data.rewards) ? parsed.data.rewards : null,
-        badges: Array.isArray(parsed.data.badges) ? parsed.data.badges : null,
-        redemptions: Array.isArray(parsed.data.redemptions) ? parsed.data.redemptions : null,
-        wakeTarget: typeof parsed.data.wakeTarget === 'string' ? parsed.data.wakeTarget : null,
+        userMeta:
+          dataNode.userMeta || dataNode.wakeTarget
+            ? migrateUserMeta(dataNode.userMeta, dataNode.wakeTarget, true)
+            : null,
+        habits: migratedHabits,
+        rewards: Array.isArray(dataNode.rewards) ? migrateRewardsArray(dataNode.rewards) : null,
+        badges: Array.isArray(dataNode.badges) ? migrateBadgesArray(dataNode.badges) : null,
+        redemptions: Array.isArray(dataNode.redemptions)
+          ? migrateRedemptionsArray(dataNode.redemptions)
+          : null,
+        versions:
+          Array.isArray(dataNode.versions) && dataNode.versions.length > 0
+            ? migrateVersionsArray(dataNode.versions)
+            : null,
+        wakeTarget:
+          typeof dataNode.userMeta?.wakeTargetTime === 'string' || typeof dataNode.wakeTarget === 'string'
+            ? normalizeWakeTime(dataNode.userMeta?.wakeTargetTime || dataNode.wakeTarget, '05:40')
+            : null,
       }
     : null;
 
   return {
     ok: true,
+    schemaVersion: Number(parsed.schemaVersion || 1),
     logs: normalizedLogs,
+    checkins,
+    reflections,
     extras,
     dayCount,
     exportedAt: typeof parsed.exportedAt === 'string' ? parsed.exportedAt : null,
@@ -312,13 +462,21 @@ export const mergeLogs = (existingLogs, incomingLogs, mode = 'merge') => {
     if (incomingTs > existingTs) {
       result[k] = incoming;
     } else if (incomingTs === existingTs) {
+      const l1 = incoming.reflection.line1 || existing.reflection.line1;
+      const l2 = incoming.reflection.line2 || existing.reflection.line2;
+      const l3 = incoming.reflection.line3 || existing.reflection.line3;
       result[k] = {
         ...existing,
         statuses: { ...existing.statuses, ...incoming.statuses },
+        records: { ...(existing.records || {}), ...(incoming.records || {}) },
         reflection: {
-          line1: incoming.reflection.line1 || existing.reflection.line1,
-          line2: incoming.reflection.line2 || existing.reflection.line2,
-          line3: incoming.reflection.line3 || existing.reflection.line3,
+          line1: l1,
+          line2: l2,
+          line3: l3,
+          touched: l1,
+          wentWell: l2,
+          tomorrowOneThing: l3,
+          updatedAt: incoming.reflection.updatedAt || existing.reflection.updatedAt,
         },
         archivedAt: incoming.archivedAt || existing.archivedAt,
         updatedAt: incoming.updatedAt || existing.updatedAt,

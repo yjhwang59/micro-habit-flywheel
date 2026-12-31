@@ -57,7 +57,12 @@ export default function ArchiveTab({
   const [confirmDeleteKey, setConfirmDeleteKey] = useState(null);
   const [importDraft, setImportDraft] = useState(null); // { filename, parsed }
   const [importError, setImportError] = useState('');
-  const [includeSettings, setIncludeSettings] = useState(false);
+  const [includeSettings, setIncludeSettings] = useState(true);
+
+  const activeHabits = useMemo(
+    () => habits.filter((h) => h.isActive !== false),
+    [habits]
+  );
 
   // 整理所有有效日期紀錄（由新到舊）
   const entries = useMemo(() => {
@@ -65,9 +70,10 @@ export default function ArchiveTab({
       .filter(([, raw]) => hasLogContent(raw))
       .map(([dateKey, raw]) => {
         const entry = normalizeLogEntry(raw);
-        const doneCount = habits.filter(
-          (h) => entry.statuses[h.id] === 'standard' || entry.statuses[h.id] === 'fallback'
-        ).length;
+        const doneCount = activeHabits.filter((h) => {
+          const s = entry.statuses[h.id];
+          return s === 'standard' || s === 'fallback' || s === 'skipped' || s === 'freeze_used';
+        }).length;
         const xp = computeDayXp(entry, habits);
         const hasRef = hasReflectionText(entry);
         const dirty = isDayDirty(entry);
@@ -76,14 +82,14 @@ export default function ArchiveTab({
           weekday: formatWeekday(dateKey),
           entry,
           doneCount,
-          isFull: habits.length > 0 && doneCount === habits.length,
+          isFull: activeHabits.length > 0 && doneCount >= activeHabits.length,
           xp,
           hasRef,
           dirty,
         };
       })
       .sort((a, b) => b.dateKey.localeCompare(a.dateKey));
-  }, [logs, habits]);
+  }, [logs, habits, activeHabits]);
 
   const summary = useMemo(() => {
     const totalDays = entries.length;
@@ -128,7 +134,7 @@ export default function ArchiveTab({
         return;
       }
       setImportError('');
-      setIncludeSettings(false);
+      setIncludeSettings(true);
       setImportDraft({ filename: file.name, parsed: result });
     };
     reader.onerror = () => {
@@ -195,7 +201,7 @@ export default function ArchiveTab({
           <div className={`p-3.5 rounded-xl ${subtleBg}`}>
             <p className={`text-[11px] ${subText}`}>備份建議</p>
             <p className="text-xs font-semibold mt-1.5 leading-snug">
-              {summary.totalDays > 0 ? '可隨時匯出 JSON / CSV' : '完成打卡後即可存檔'}
+              可隨時匯出 JSON / CSV 備份保存
             </p>
           </div>
         </div>
@@ -205,15 +211,10 @@ export default function ArchiveTab({
           <button
             type="button"
             onClick={onExportJson}
-            disabled={summary.totalDays === 0}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition ${
-              summary.totalDays > 0
-                ? 'bg-[#6B8E7B] text-white hover:opacity-90 cursor-pointer shadow-sm'
-                : `${subtleBg} ${subText} cursor-not-allowed opacity-60`
-            }`}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition bg-[#6B8E7B] text-white hover:opacity-90 cursor-pointer shadow-sm"
           >
             <Download className="w-3.5 h-3.5" />
-            匯出 JSON 完整備份
+            匯出 JSON 備份
           </button>
 
           <button
@@ -227,7 +228,7 @@ export default function ArchiveTab({
             }`}
           >
             <FileSpreadsheet className="w-3.5 h-3.5" />
-            匯出 CSV 試算表
+            匯出打卡紀錄 CSV
           </button>
 
           <button
@@ -328,7 +329,7 @@ export default function ArchiveTab({
                 onClick={() => handleApplyImport('replace')}
                 className="px-3.5 py-1.5 rounded-xl bg-rose-600/90 text-white text-xs font-semibold hover:bg-rose-600 transition cursor-pointer"
               >
-                覆蓋現有紀錄
+                完整覆蓋還原
               </button>
               <button
                 type="button"
@@ -345,8 +346,12 @@ export default function ArchiveTab({
       {/* 搜尋與篩選列 */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="relative flex-1 max-w-md">
+          <label htmlFor="archive-search-input" className="sr-only">
+            搜尋打卡存檔日期或反省筆記
+          </label>
           <Search className={`w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 ${subText}`} />
           <input
+            id="archive-search-input"
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
@@ -398,7 +403,7 @@ export default function ArchiveTab({
             <>
               <h3 className="font-bold text-base">還沒有任何打卡存檔</h3>
               <p className={`text-xs max-w-sm mx-auto leading-relaxed ${subText}`}>
-                回到「今日打卡」勾選完成的微習慣並點擊「存檔今日紀錄」，就能在這裡隨時回顧每天的成長與三行反省。
+                回到「今日打卡」勾選完成的微習慣並點擊「儲存今日紀錄」，就能在這裡隨時回顧每天的成長與三行反省。
               </p>
               <button
                 type="button"
@@ -429,6 +434,10 @@ export default function ArchiveTab({
         <div className="space-y-3">
           {filteredEntries.map(({ dateKey, weekday, entry, doneCount, xp, hasRef, dirty }) => {
             const isConfirming = confirmDeleteKey === dateKey;
+            const displayHabits = habits.filter(
+              (h) => h.isActive !== false || Boolean(entry.statuses[h.id])
+            );
+
             return (
               <article key={dateKey} className={`p-4 sm:p-5 rounded-2xl border space-y-3.5 transition ${card}`}>
                 {/* 頂部資訊與操作列 */}
@@ -469,9 +478,9 @@ export default function ArchiveTab({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-2 shrink-0 flex-wrap">
                     <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-[#D99B66]/15 text-[#D99B66]">
-                      +{xp} XP · {doneCount}/{habits.length}
+                      +{xp} XP · {doneCount}/{activeHabits.length}
                     </span>
                     <button
                       type="button"
@@ -517,7 +526,7 @@ export default function ArchiveTab({
 
                 {/* 習慣完成狀態膠囊 */}
                 <div className="flex flex-wrap gap-2">
-                  {habits.map((h) => {
+                  {displayHabits.map((h) => {
                     const st = entry.statuses[h.id] || 'none';
                     const title = h.id === 'wake_up' ? `${wakeTarget} 起床 + 見自然光` : h.title;
                     if (st === 'standard') {
@@ -539,6 +548,16 @@ export default function ArchiveTab({
                         >
                           <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                           {title} · 降級版
+                        </span>
+                      );
+                    }
+                    if (st === 'skipped' || st === 'freeze_used') {
+                      return (
+                        <span
+                          key={h.id}
+                          className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-xl bg-slate-500/15 text-slate-500 font-medium"
+                        >
+                          {st === 'freeze_used' ? '🛡️ 護盾' : '⏸ 跳過'} · {title}
                         </span>
                       );
                     }

@@ -1,10 +1,11 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   Sun, Moon, Bike, BookOpen, CheckCircle2, Flame, Trophy,
-  Gift, Settings, BarChart3, History, Plus, Trash2, LogIn, LogOut,
-  Award, Sparkles, GitBranch, ShieldCheck, Calendar, RotateCcw,
+  Gift, Settings, BarChart3, History, LogIn, LogOut,
+  Award, Sparkles, GitBranch, ShieldCheck, Calendar,
   Cloud, HardDrive, AlertCircle, Check, Archive, Save,
-  ChevronLeft, ChevronRight, Clock, X
+  ChevronLeft, ChevronRight, Clock, X, Shield, PauseCircle,
+  PlayCircle, SlidersHorizontal, SkipForward, Download
 } from 'lucide-react';
 import {
   ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid
@@ -13,23 +14,52 @@ import { signInWithPopup, signOut as firebaseSignOut, onAuthStateChanged } from 
 import { collection, addDoc, getDocs, query, orderBy, doc, setDoc, deleteDoc } from 'firebase/firestore';
 import { auth, db, googleProvider, isFirebaseConfigured } from './firebase';
 import ArchiveTab from './components/ArchiveTab';
+import AdminSettingsPanel from './components/AdminSettingsPanel';
+import OnboardingModal from './components/OnboardingModal';
+import FlywheelHeatmapCard, {
+  MISS_REASON_LABEL_MAP,
+  MISS_REASON_OPTIONS,
+} from './components/FlywheelHeatmapCard';
 import {
-  dateToStr,
+  BADGE_CONDITION_META,
+  DEFAULT_BADGES_V2,
+  DEFAULT_HABITS_V2,
+  DEFAULT_REWARDS_V2,
+  DEFAULT_USER_META_V2,
+  DEFAULT_VERSIONS_V2,
+  HABIT_PERIOD_META,
+} from './data/templates';
+import {
+  deriveRecordsFromLogs,
+  migrateV1ToV2,
+  normalizeTimeInText,
+  normalizeWakeTime,
+} from './utils/migration';
+import {
   todayStr,
   offsetDateStr,
   formatWeekday,
+  formatClockTime,
   formatSaveTime,
+  formatRedeemDate,
   loadState,
   saveState,
   EMPTY_REFLECTION,
   normalizeLogEntry,
+  countReflectionLines,
   hasLogContent,
-  hasReflectionText,
   isDayDirty,
   exportBackupJson,
   exportLogsCsv,
   mergeLogs,
 } from './utils/archive';
+import { pickCelebrateQuote, playCelebrateChime } from './utils/celebrate';
+
+// ==========================================
+// v2.0.0 版本更新說明草稿（供後台「版本更新記錄」模組直接檢視與發布）
+// ==========================================
+export const V2_RELEASE_DRAFT_NOTE =
+  'v2.0.0 重大升級：新增 90 秒情境式新手引導（「承諾我的飛輪目標」）、打卡 Celebrate 即時慶祝微互動與正向短句、三態打卡（標準版／降級版／合理跳過）、2 個飛輪護盾與旅遊生病暫停模式、近 7/30/90 天飛輪熱力圖與連續 3 天阻力診斷快速微調；同步完成 URL 路由、睡前反省雙向聯動、兌換核銷紀錄、JSON/CSV 完整備份還原、PWA Manifest 與 V1→V2 無損資料遷移。';
 
 // ==========================================
 // 1. 專屬 SVG 品牌 Logo：晨曦圓環 (Dawn Ring)
@@ -59,93 +89,34 @@ const BrandLogo = ({ className = 'w-9 h-9' }) => (
 );
 
 // ==========================================
-// 2. 預設資料與常數
+// 2. URL 路由對應（P0-1：支援 /、/archive、/rewards、/admin 與瀏覽器上下頁）
 // ==========================================
-const DEFAULT_HABITS = [
-  {
-    id: 'wake_up',
-    title: '5:40 起床 + 見自然光',
-    trigger: '鬧鐘響時下床拉開窗簾',
-    fallback: '5:40～5:55 窗口內起床 + 喝杯水',
-    xpStandard: 30,
-    xpFallback: 15,
-    icon: 'sun',
-  },
-  {
-    id: 'cycling',
-    title: '上/下班騎單車 30 分鐘',
-    trigger: '通勤預設選項',
-    fallback: '飯後走 10 分鐘 或 原地深蹲 10 下',
-    xpStandard: 40,
-    xpFallback: 20,
-    icon: 'bike',
-  },
-  {
-    id: 'reflection',
-    title: '睡前三行反省',
-    trigger: '關燈前寫下三件事',
-    fallback: '只寫一句今天做得還行的事',
-    xpStandard: 30,
-    xpFallback: 15,
-    icon: 'book',
-  },
-];
+const TAB_TO_PATH = {
+  today: '/',
+  archive: '/archive',
+  rewards: '/rewards',
+  admin: '/admin',
+};
 
-const DEFAULT_REWARDS = [
-  { id: 'r1', title: '手沖精品咖啡一杯', cost: 150, type: 'gift', desc: '獎勵自己穩定早起的晨間儀式' },
-  { id: 'r2', title: '無罪惡感追劇 1 小時', cost: 200, type: 'gift', desc: '放鬆不內耗的充電時光' },
-  { id: 'r3', title: '單車周邊小升級', cost: 600, type: 'gift', desc: '購買一直想換的車燈或水壺' },
-];
+const parseRouteFromLocation = () => {
+  if (typeof window === 'undefined') return { tab: 'today', normalizedPath: '/' };
+  const rawHash = window.location.hash.replace(/^#/, '');
+  const candidate = rawHash.startsWith('/') ? rawHash : window.location.pathname;
+  const clean = candidate.replace(/\/+$/, '') || '/';
 
-const DEFAULT_BADGES = [
-  { id: 'b1', name: '晨光啟程者', desc: '累計完成 3 次打卡', reqCount: 3, icon: '🌅' },
-  { id: 'b2', name: '不連斷守護者', desc: '累計獲得 150 XP', reqXp: 150, icon: '🛡️' },
-  { id: 'b3', name: '飛輪推進器', desc: '等級達到 Lv.3', reqLevel: 3, icon: '⚙️' },
-];
-
-const DEFAULT_VERSIONS = [
-  {
-    id: 'v-init-5',
-    version: 'v1.4.0',
-    type: 'Minor',
-    note: '優化每日打卡紀錄存檔：新增明確存檔狀態與時間戳記、跨日補登與近 7 天快速切換、專屬「打卡存檔」歷史檢視分頁、JSON/CSV 備份匯出與匯入還原，以及 Firebase Firestore users/{uid}/daily_logs 雲端同步',
-    date: '2026-12-31',
-  },
-  {
-    id: 'v-init-4',
-    version: 'v1.3.1',
-    type: 'Patch',
-    note: '例行 Patch 版本更新，同步套件與預設版本號至 v1.3.1',
-    date: '2026-12-31',
-  },
-  {
-    id: 'v-init-3',
-    version: 'v1.3.0',
-    type: 'Minor',
-    note: '後台新增版本更新記錄 (Version Bump / Changelog) 模組，支援 Major/Minor/Patch 快速升版與 Firebase app_versions 同步',
-    date: '2026-12-31',
-  },
-  {
-    id: 'v-init-2',
-    version: 'v1.2.0',
-    type: 'Minor',
-    note: '新增晨曦圓環 SVG Logo、遊戲化 XP 點數、獎章牆與贈品兌換商店，完整支援 RWD',
-    date: '2026-12-30',
-  },
-  {
-    id: 'v-init-1',
-    version: 'v1.0.0',
-    type: 'Major',
-    note: '微習慣飛輪初版上線：5:40起床、單車30分、睡前三行反省',
-    date: '2026-12-29',
-  },
-];
+  if (clean === '/rewards') return { tab: 'rewards', normalizedPath: '/rewards' };
+  if (clean === '/admin' || clean.startsWith('/admin/')) return { tab: 'admin', normalizedPath: '/admin' };
+  if (clean === '/archive') return { tab: 'archive', normalizedPath: '/archive' };
+  return { tab: 'today', normalizedPath: '/' };
+};
 
 // 狀態循環：none -> standard -> fallback -> none
 const NEXT_STATUS = {
   none: 'standard',
   standard: 'fallback',
   fallback: 'none',
+  skipped: 'standard',
+  freeze_used: 'standard',
 };
 
 const LEVEL_TITLES = [
@@ -162,6 +133,7 @@ const getLevelTitle = (level) => LEVEL_TITLES[Math.min(level - 1, LEVEL_TITLES.l
 const getIcon = (name, cls = 'w-5 h-5') => {
   if (name === 'sun') return <Sun className={cls} />;
   if (name === 'bike') return <Bike className={cls} />;
+  if (name === 'sparkles') return <Sparkles className={cls} />;
   return <BookOpen className={cls} />;
 };
 
@@ -182,69 +154,142 @@ const bumpSemver = (versionStr, bumpType) => {
   return `v${parts.join('.')}`;
 };
 
+const formatHabitDisplayTitle = (habit, wakeTargetTime) => {
+  const normalizedWake = normalizeWakeTime(wakeTargetTime);
+  if (habit.id === 'wake_up') {
+    const stripped = habit.title.replace(/^\d{1,2}:\d{2}\s*/, '');
+    return `${normalizedWake} ${stripped || '起床 + 見自然光'}`;
+  }
+  return normalizeTimeInText(habit.title);
+};
+
+// 列舉起訖日期之間的所有 YYYY-MM-DD（最多 180 天保護）
+const enumerateDateRange = (startStr, endStr) => {
+  const dates = [];
+  if (!startStr || !endStr || endStr < startStr) return dates;
+  let cursor = startStr;
+  let guard = 0;
+  while (cursor <= endStr && guard < 180) {
+    dates.push(cursor);
+    cursor = offsetDateStr(1, cursor);
+    guard += 1;
+  }
+  return dates;
+};
+
 // ==========================================
 // 3. 主應用程式 App
 // ==========================================
 export default function App() {
-  // 主題與導覽
+  // 啟動時先執行一次無損遷移 migrateV1ToV2()
+  const bootStateRef = useRef(null);
+  if (!bootStateRef.current) {
+    bootStateRef.current = migrateV1ToV2();
+  }
+  const boot = bootStateRef.current;
+
+  // 主題與 URL 路由導覽
   const [darkMode, setDarkMode] = useState(() => loadState('mhf_dark', false));
-  const [activeTab, setActiveTab] = useState('today'); // today | archive | rewards | admin
+  const [activeTab, setActiveTab] = useState(() => parseRouteFromLocation().tab); // today | archive | rewards | admin
   const [adminSubTab, setAdminSubTab] = useState('dashboard'); // dashboard | settings | changelog
 
   // 登入狀態（Firebase Auth 或 Demo 模式）
   const [user, setUser] = useState(() => loadState('mhf_user', null));
   const [authLoading, setAuthLoading] = useState(false);
 
-  // 核心資料（自動同步至 localStorage）
-  const [habits, setHabits] = useState(() => loadState('mhf_habits', DEFAULT_HABITS));
-  const [logs, setLogs] = useState(() => loadState('mhf_logs', {}));
-  const [rewards, setRewards] = useState(() => loadState('mhf_rewards', DEFAULT_REWARDS));
-  const [badges, setBadges] = useState(() => loadState('mhf_badges', DEFAULT_BADGES));
-  const [redemptions, setRedemptions] = useState(() => loadState('mhf_redemptions', []));
-  const [versions, setVersions] = useState(() => loadState('mhf_versions', DEFAULT_VERSIONS));
+  // V2 核心資料（Local-First，自動同步至 localStorage）
+  const [userMeta, setUserMeta] = useState(() => boot.userMeta);
+  const [habits, setHabits] = useState(() => boot.habits);
+  const [logs, setLogs] = useState(() => boot.logs);
+  const [rewards, setRewards] = useState(() => boot.rewards);
+  const [badges, setBadges] = useState(() => boot.badges);
+  const [redemptions, setRedemptions] = useState(() => boot.redemptions);
+  const [versions, setVersions] = useState(() => boot.versions);
   const [versionSyncMode, setVersionSyncMode] = useState(isFirebaseConfigured ? 'firebase' : 'local');
   const [logSyncMode, setLogSyncMode] = useState(isFirebaseConfigured ? 'firebase' : 'local');
+
+  // 新手引導手動觸發開關
+  const [manualOnboardingOpen, setManualOnboardingOpen] = useState(false);
+
+  // 打卡慶祝動畫與卡片快速微調／跳過選單狀態
+  const [celebrationAnim, setCelebrationAnim] = useState(null); // { habitId, variant, seq }
+  const [skipPickerHabitId, setSkipPickerHabitId] = useState(null);
+  const [quickEditHabitId, setQuickEditHabitId] = useState(null);
 
   // 打卡日期與存檔同步狀態
   const [selectedDate, setSelectedDate] = useState(() => todayStr());
   const [storageError, setStorageError] = useState(null);
   const [isSavingLog, setIsSavingLog] = useState(false);
   const [isSyncingLogs, setIsSyncingLogs] = useState(false);
+  const [lastAutoSavedAt, setLastAutoSavedAt] = useState('');
 
-  // UI 互動狀態
+  // UI 互動與 v2.0.0 版本升版說明草稿
   const [xpToast, setXpToast] = useState(null);
   const toastTimerRef = useRef(null);
-  const [newRewardTitle, setNewRewardTitle] = useState('');
-  const [newRewardCost, setNewRewardCost] = useState(100);
-  const [newRewardDesc, setNewRewardDesc] = useState('');
-  const [newBadgeName, setNewBadgeName] = useState('');
-  const [newBadgeDesc, setNewBadgeDesc] = useState('');
-  const [newBadgeIcon, setNewBadgeIcon] = useState('🏅');
-  const [newBadgeReqXp, setNewBadgeReqXp] = useState(300);
-  const [bumpNote, setBumpNote] = useState('');
-  const [wakeTarget, setWakeTarget] = useState(() => loadState('mhf_wake_target', '05:40'));
+  const [bumpNote, setBumpNote] = useState(() => {
+    const topVer = (boot.versions?.[0]?.version || 'v1.4.0').replace(/^v/, '');
+    return topVer.startsWith('1.') ? V2_RELEASE_DRAFT_NOTE : '';
+  });
 
-  const persistLocal = (key, val) => {
+  const wakeTarget = normalizeWakeTime(userMeta.wakeTargetTime);
+
+  const navigateToTab = useCallback((nextTab) => {
+    const targetPath = TAB_TO_PATH[nextTab] || '/';
+    setActiveTab(nextTab);
+    if (typeof window !== 'undefined') {
+      const currentClean = window.location.pathname.replace(/\/+$/, '') || '/';
+      if (currentClean !== targetPath || window.location.hash) {
+        window.history.pushState({ tab: nextTab }, '', targetPath);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const { tab, normalizedPath } = parseRouteFromLocation();
+    if (window.location.hash.startsWith('#/')) {
+      window.history.replaceState({ tab }, '', normalizedPath);
+    }
+    const handlePopState = () => {
+      setActiveTab(parseRouteFromLocation().tab);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  const persistLocal = useCallback((key, val) => {
     const res = saveState(key, val);
     if (!res.ok) {
       setStorageError(res.error);
     }
-  };
+  }, []);
+
+  const markAutoSaved = useCallback(() => {
+    setLastAutoSavedAt(formatClockTime(new Date()));
+  }, []);
 
   // 安全同步儲存 localStorage
-  useEffect(() => persistLocal('mhf_dark', darkMode), [darkMode]);
-  useEffect(() => persistLocal('mhf_user', user), [user]);
-  useEffect(() => persistLocal('mhf_habits', habits), [habits]);
-  useEffect(() => persistLocal('mhf_logs', logs), [logs]);
-  useEffect(() => persistLocal('mhf_rewards', rewards), [rewards]);
-  useEffect(() => persistLocal('mhf_badges', badges), [badges]);
-  useEffect(() => persistLocal('mhf_redemptions', redemptions), [redemptions]);
-  useEffect(() => persistLocal('mhf_versions', versions), [versions]);
-  useEffect(() => persistLocal('mhf_wake_target', wakeTarget), [wakeTarget]);
+  useEffect(() => persistLocal('mhf_dark', darkMode), [darkMode, persistLocal]);
+  useEffect(() => persistLocal('mhf_user', user), [user, persistLocal]);
+  useEffect(() => {
+    persistLocal('mhf_meta', userMeta);
+    persistLocal('mhf_wake_target', normalizeWakeTime(userMeta.wakeTargetTime));
+  }, [userMeta, persistLocal]);
+  useEffect(() => persistLocal('mhf_habits', habits), [habits, persistLocal]);
+  useEffect(() => {
+    persistLocal('mhf_logs', logs);
+    const { checkins, reflections } = deriveRecordsFromLogs(logs, habits);
+    persistLocal('mhf_checkins', checkins);
+    persistLocal('mhf_reflections', reflections);
+  }, [logs, habits, persistLocal]);
+  useEffect(() => persistLocal('mhf_rewards', rewards), [rewards, persistLocal]);
+  useEffect(() => persistLocal('mhf_badges', badges), [badges, persistLocal]);
+  useEffect(() => persistLocal('mhf_redemptions', redemptions), [redemptions, persistLocal]);
+  useEffect(() => persistLocal('mhf_versions', versions), [versions, persistLocal]);
 
   // Firebase Auth 監聽
   useEffect(() => {
-    if (!isFirebaseConfigured || !auth) return;
+    if (!isFirebaseConfigured || !auth) return undefined;
     const unsubscribe = onAuthStateChanged(auth, (fbUser) => {
       if (fbUser) {
         setUser({
@@ -261,7 +306,7 @@ export default function App() {
 
   // 嘗試從 Firestore `app_versions` 載入歷史版本
   useEffect(() => {
-    if (!isFirebaseConfigured || !db) return;
+    if (!isFirebaseConfigured || !db) return undefined;
     let active = true;
     (async () => {
       try {
@@ -284,7 +329,7 @@ export default function App() {
 
   // 當以 Firebase Google 帳號登入時，載入並合併雲端每日打卡存檔 `users/{uid}/daily_logs`
   useEffect(() => {
-    if (!isFirebaseConfigured || !db || user?.mode !== 'firebase' || !user?.uid) return;
+    if (!isFirebaseConfigured || !db || user?.mode !== 'firebase' || !user?.uid) return undefined;
     let active = true;
     (async () => {
       try {
@@ -307,14 +352,14 @@ export default function App() {
     };
   }, [user?.uid, user?.mode]);
 
-  const showToast = (msg, duration = 2000) => {
+  const showToast = useCallback((msg, duration = 2400) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setXpToast(msg);
     toastTimerRef.current = setTimeout(() => {
       setXpToast(null);
       toastTimerRef.current = null;
     }, duration);
-  };
+  }, []);
 
   useEffect(() => () => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -325,13 +370,28 @@ export default function App() {
   const twoDaysAgoDate = offsetDateStr(-2);
   const isViewingToday = selectedDate === currentDate;
 
+  const isPausedNow = Boolean(userMeta.pauseUntil && userMeta.pauseUntil >= currentDate);
+
+  const pausedDatesSet = useMemo(() => {
+    const set = new Set(Array.isArray(userMeta.pausedDates) ? userMeta.pausedDates : []);
+    if (userMeta.pauseUntil && userMeta.pauseUntil >= currentDate) {
+      enumerateDateRange(currentDate, userMeta.pauseUntil).forEach((d) => set.add(d));
+    }
+    return set;
+  }, [userMeta.pausedDates, userMeta.pauseUntil, currentDate]);
+
+  const activeHabits = useMemo(
+    () => habits.filter((h) => h.isActive !== false).sort((a, b) => a.order - b.order),
+    [habits]
+  );
+
   const activeLog = useMemo(
     () => normalizeLogEntry(logs[selectedDate]),
     [logs, selectedDate]
   );
 
   // ==========================================
-  // 4. 數據與遊戲化計算 (XP / Level / 不連斷飛輪 / 圖表)
+  // 4. 數據、不連斷飛輪、護盾觸發與阻力診斷計算
   // ==========================================
   const stats = useMemo(() => {
     let totalXp = 0;
@@ -340,100 +400,159 @@ export default function App() {
     let fallbackCount = 0;
     let recordedDaysCount = 0;
     let archivedDaysCount = 0;
+    let earliestLogDate = null;
 
-    Object.values(logs).forEach((day) => {
-      if (hasLogContent(day)) recordedDaysCount += 1;
+    const habitMap = new Map(habits.map((h) => [h.id, h]));
+
+    Object.entries(logs).forEach(([dateKey, day]) => {
+      if (hasLogContent(day)) {
+        recordedDaysCount += 1;
+        if (!earliestLogDate || dateKey < earliestLogDate) {
+          earliestLogDate = dateKey;
+        }
+      }
       if (day?.archivedAt) archivedDaysCount += 1;
       const statuses = day?.statuses || {};
-      habits.forEach((h) => {
-        const s = statuses[h.id];
+      Object.entries(statuses).forEach(([habitId, s]) => {
+        const h = habitMap.get(habitId);
+        const recXp = day?.records?.[habitId]?.xpEarned;
         if (s === 'standard') {
-          totalXp += Number(h.xpStandard) || 0;
+          totalXp += typeof recXp === 'number' ? recXp : Number(h?.standardXp ?? 30) || 0;
           totalCheckins += 1;
           standardCount += 1;
         } else if (s === 'fallback') {
-          totalXp += Number(h.xpFallback) || 0;
+          totalXp += typeof recXp === 'number' ? recXp : Number(h?.fallbackXp ?? 15) || 0;
           totalCheckins += 1;
           fallbackCount += 1;
         }
       });
     });
 
-    const spentXp = redemptions.reduce((sum, r) => sum + (Number(r.cost) || 0), 0);
+    const spentXp = redemptions.reduce((sum, r) => sum + (Number(r.costXp) || 0), 0);
     const availableXp = Math.max(0, totalXp - spentXp);
     const level = Math.floor(totalXp / 200) + 1;
     const levelProgress = totalXp % 200;
 
-    // 判斷目前檢視日期已完成數量
     const selectedStatuses = logs[selectedDate]?.statuses || {};
-    const selectedDoneCount = habits.filter(
-      (h) => selectedStatuses[h.id] === 'standard' || selectedStatuses[h.id] === 'fallback'
-    ).length;
+    const selectedDoneCount = activeHabits.filter((h) => {
+      const st = selectedStatuses[h.id];
+      return st === 'standard' || st === 'fallback' || st === 'skipped' || st === 'freeze_used';
+    }).length;
 
-    // 「不連斷兩天」飛輪偵測
-    const yStatuses = logs[yesterdayDate]?.statuses || {};
-    const yDoneCount = habits.filter(
-      (h) => yStatuses[h.id] === 'standard' || yStatuses[h.id] === 'fallback'
-    ).length;
-    const missedHabitsYesterday = habits.filter(
-      (h) => yStatuses[h.id] !== 'standard' && yStatuses[h.id] !== 'fallback'
-    );
+    // 判斷某日狀態：'active'（有標準/降級/護盾） | 'neutral'（暫停模式或啟用習慣皆合理跳過） | 'missed'
+    const classifyDay = (dateKey) => {
+      const st = logs[dateKey]?.statuses || {};
+      const hasActiveDone = Object.values(st).some(
+        (s) => s === 'standard' || s === 'fallback' || s === 'freeze_used'
+      );
+      if (hasActiveDone) return 'active';
+
+      const hasSkip = Object.values(st).some((s) => s === 'skipped');
+      if (pausedDatesSet.has(dateKey) || hasSkip) return 'neutral';
+      return 'missed';
+    };
+
+    const yClass = classifyDay(yesterdayDate);
     const missedYesterdayAll =
-      yDoneCount === 0 &&
-      Object.keys(logs).length > 0 &&
-      Boolean(logs[twoDaysAgoDate] || Object.keys(logs).some((k) => k < currentDate && hasLogContent(logs[k])));
+      !isPausedNow &&
+      yClass === 'missed' &&
+      recordedDaysCount > 0 &&
+      Boolean(earliestLogDate && earliestLogDate < currentDate);
 
-    // 計算「不連斷」飛輪連續天數（每天至少完成 1 項標準版或降級版）
-    let flywheelStreak = 0;
-    let allowedGap = true;
-    for (let i = 0; i < 60; i++) {
-      const k = offsetDateStr(-i);
-      const st = logs[k]?.statuses || {};
-      const done = habits.some((h) => st[h.id] === 'standard' || st[h.id] === 'fallback');
-      if (done) {
-        flywheelStreak += 1;
-        allowedGap = true;
-      } else if (i === 0) {
-        // 今天尚未完成不中斷
-        continue;
-      } else if (allowedGap) {
-        // 允許單日斷點（只要不連斷兩天）
-        allowedGap = false;
-      } else {
-        break;
+    // 計算「不連斷兩天」連續天數
+    const computeStreakFrom = (startOffset, pretendYesterdayFrozen = false) => {
+      let streak = 0;
+      let allowedGap = true;
+      for (let i = startOffset; i < 120; i++) {
+        const k = offsetDateStr(-i);
+        const cls = pretendYesterdayFrozen && k === yesterdayDate ? 'active' : classifyDay(k);
+        if (cls === 'active') {
+          streak += 1;
+          allowedGap = true;
+        } else if (cls === 'neutral') {
+          continue;
+        } else if (i === 0) {
+          continue;
+        } else if (allowedGap) {
+          allowedGap = false;
+        } else {
+          break;
+        }
+      }
+      return streak;
+    };
+
+    const flywheelStreak = computeStreakFrom(0, false);
+
+    // P1-2 自動護盾偵測：若因連續兩天未完成而使原本 > 0 的連續天數歸零，提示是否用 1 個護盾守住
+    let shieldRescueStreak = 0;
+    if (
+      !isPausedNow &&
+      userMeta.freezesRemaining > 0 &&
+      userMeta.shieldDismissedDate !== yesterdayDate &&
+      flywheelStreak === 0 &&
+      classifyDay(yesterdayDate) === 'missed' &&
+      classifyDay(twoDaysAgoDate) === 'missed'
+    ) {
+      const rescued = computeStreakFrom(0, true);
+      // 扣除 pretend 昨天那 1 天，若原本就有累積飛輪天數 (> 0)，代表確實因連斷兩天即將歸零
+      const priorStreak = Math.max(0, rescued - 1);
+      if (priorStreak > 0) {
+        shieldRescueStreak = priorStreak;
       }
     }
 
-    // 近 7 天每日狀態點
-    const last7Days = [];
-    for (let i = 6; i >= 0; i--) {
-      const d = new Date();
-      d.setDate(d.getDate() - i);
-      const key = dateToStr(d);
-      const st = logs[key]?.statuses || {};
-      const hasStd = habits.some((h) => st[h.id] === 'standard');
-      const hasFb = habits.some((h) => st[h.id] === 'fallback');
-      const doneCount = habits.filter((h) => st[h.id] === 'standard' || st[h.id] === 'fallback').length;
-      last7Days.push({
-        key,
-        label: i === 0 ? '今' : `${d.getMonth() + 1}/${d.getDate()}`,
-        state: doneCount === habits.length && habits.length > 0 ? 'full' : hasStd || hasFb ? 'partial' : 'none',
-        doneCount,
-        archived: Boolean(logs[key]?.archivedAt),
+    // P1-4 阻力診斷規則引擎：某啟用中習慣連續 3 天為 fallback、skipped 或未打卡
+    const resistanceHabitIds = new Set();
+    if (!isPausedNow) {
+      const past3Window = [offsetDateStr(-3), offsetDateStr(-2), offsetDateStr(-1)];
+      const todayIncludedWindow = [offsetDateStr(-2), offsetDateStr(-1), currentDate];
+
+      activeHabits.forEach((h) => {
+        const checkWindow = (win, requireTodayExplicit) => {
+          if (win.some((d) => pausedDatesSet.has(d))) return false;
+          if (requireTodayExplicit) {
+            const todaySt = logs[currentDate]?.statuses?.[h.id] || 'none';
+            if (todaySt !== 'fallback' && todaySt !== 'skipped') return false;
+          }
+
+          const allNonStandard = win.every((d) => {
+            const st = logs[d]?.statuses?.[h.id] || 'none';
+            return st === 'fallback' || st === 'skipped' || st === 'none';
+          });
+          if (!allNonStandard) return false;
+
+          // 確保使用者已開始使用滿 3 天，或這 3 天皆明確標記了降級／跳過（避免新用戶第 1 天誤報）
+          const allExplicitFbOrSkip = win.every((d) => {
+            const st = logs[d]?.statuses?.[h.id];
+            return st === 'fallback' || st === 'skipped';
+          });
+          const hasHistoryBeforeWindow = Boolean(earliestLogDate && earliestLogDate <= win[0]);
+          return allExplicitFbOrSkip || hasHistoryBeforeWindow;
+        };
+
+        if (checkWindow(past3Window, false) || checkWindow(todayIncludedWindow, true)) {
+          resistanceHabitIds.add(h.id);
+        }
       });
     }
 
-    // 近 14 天執行圖表數據
+    // 近 14 天 XP 飛輪統計數據
     const chartData = [];
     for (let i = 13; i >= 0; i--) {
       const d = new Date();
       d.setDate(d.getDate() - i);
-      const key = dateToStr(d);
-      const dayLog = logs[key]?.statuses || {};
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+        d.getDate()
+      ).padStart(2, '0')}`;
+      const dayEntry = logs[key];
+      const dayStatuses = dayEntry?.statuses || {};
       let dayXp = 0;
-      habits.forEach((h) => {
-        if (dayLog[h.id] === 'standard') dayXp += Number(h.xpStandard) || 0;
-        if (dayLog[h.id] === 'fallback') dayXp += Number(h.xpFallback) || 0;
+      Object.entries(dayStatuses).forEach(([habitId, s]) => {
+        const h = habitMap.get(habitId);
+        const recXp = dayEntry?.records?.[habitId]?.xpEarned;
+        if (s === 'standard') dayXp += typeof recXp === 'number' ? recXp : Number(h?.standardXp ?? 30) || 0;
+        if (s === 'fallback') dayXp += typeof recXp === 'number' ? recXp : Number(h?.fallbackXp ?? 15) || 0;
       });
       chartData.push({
         date: `${d.getMonth() + 1}/${d.getDate()}`,
@@ -441,8 +560,8 @@ export default function App() {
       });
     }
 
-    const totalPossibleToday = habits.length || 1;
-    const completionRate = Math.round((selectedDoneCount / totalPossibleToday) * 100);
+    const totalPossibleToday = activeHabits.length || 1;
+    const completionRate = Math.min(100, Math.round((selectedDoneCount / totalPossibleToday) * 100));
 
     return {
       totalXp,
@@ -459,69 +578,317 @@ export default function App() {
       completionRate,
       flywheelStreak,
       missedYesterdayAll,
-      missedHabitsYesterday,
-      last7Days,
+      shieldRescueStreak,
+      resistanceHabitIds,
       chartData,
     };
-  }, [logs, habits, redemptions, currentDate, selectedDate, yesterdayDate, twoDaysAgoDate]);
+  }, [
+    logs,
+    habits,
+    activeHabits,
+    redemptions,
+    pausedDatesSet,
+    isPausedNow,
+    userMeta.freezesRemaining,
+    userMeta.shieldDismissedDate,
+    currentDate,
+    selectedDate,
+    yesterdayDate,
+    twoDaysAgoDate,
+  ]);
 
-  // 設定習慣狀態（支援直接選擇 標準 / 降級 / 清除，並修復閉包舊狀態問題）
-  const setHabitStatus = (habit, next) => {
+  // 觸發 Celebrate 動畫與選用音效
+  const triggerCelebration = (habitId, variant) => {
+    setCelebrationAnim((prev) => ({
+      habitId,
+      variant,
+      seq: (prev?.seq || 0) + 1,
+    }));
+    if (userMeta.celebrationSoundEnabled) {
+      playCelebrateChime(variant);
+    }
+  };
+
+  // 設定習慣打卡狀態（支援 standard / fallback / skipped / freeze_used / none）
+  const setHabitStatus = (habit, next, options = {}) => {
+    const { missReason = undefined, silentToast = false } = options;
     const prev = activeLog.statuses?.[habit.id] || 'none';
-    if (prev === next) return;
+    const prevReason = activeLog.records?.[habit.id]?.missReason;
+    if (prev === next && prevReason === missReason) return;
+
+    const xpOf = (s) =>
+      s === 'standard' ? Number(habit.standardXp) || 0 : s === 'fallback' ? Number(habit.fallbackXp) || 0 : 0;
 
     const nowIso = new Date().toISOString();
     setLogs((prevLogs) => {
       const base = normalizeLogEntry(prevLogs[selectedDate]);
+      const nextStatuses = { ...base.statuses };
+      const nextRecords = { ...(base.records || {}) };
+
+      if (next === 'none') {
+        delete nextStatuses[habit.id];
+        delete nextRecords[habit.id];
+      } else {
+        nextStatuses[habit.id] = next;
+        nextRecords[habit.id] = {
+          date: selectedDate,
+          habitId: habit.id,
+          status: next,
+          xpEarned: xpOf(next),
+          ...(missReason ? { missReason } : {}),
+          completedAt: nowIso,
+        };
+      }
+
       return {
         ...prevLogs,
         [selectedDate]: {
           ...base,
-          statuses: {
-            ...base.statuses,
-            [habit.id]: next,
-          },
+          statuses: nextStatuses,
+          records: nextRecords,
           updatedAt: nowIso,
         },
       };
     });
 
-    const xpOf = (s) => (s === 'standard' ? Number(habit.xpStandard) : s === 'fallback' ? Number(habit.xpFallback) : 0);
+    if (next === 'standard' || next === 'fallback') {
+      triggerCelebration(habit.id, next);
+      setSkipPickerHabitId((curr) => (curr === habit.id ? null : curr));
+    }
+
+    if (silentToast) return;
+
+    if (next === 'skipped') {
+      const reasonText = missReason ? `（${MISS_REASON_LABEL_MAP[missReason]}）` : '';
+      showToast(`已標記今天合理跳過${reasonText} · 飛輪不中斷`, 2200);
+      return;
+    }
+
     const diff = xpOf(next) - xpOf(prev);
-    if (diff !== 0) {
-      showToast(diff > 0 ? `+${diff} XP` : `${diff} XP`, 1500);
+    if (diff > 0) {
+      showToast(`+${diff} XP · ${pickCelebrateQuote()}`, 2500);
+    } else if (diff < 0) {
+      showToast(`${diff} XP`, 1500);
     }
   };
 
   // 循環切換習慣狀態
   const toggleHabit = (habit) => {
     const prev = activeLog.statuses?.[habit.id] || 'none';
-    setHabitStatus(habit, NEXT_STATUS[prev]);
+    setHabitStatus(habit, NEXT_STATUS[prev] || 'standard');
   };
 
-  // 更新睡前三行反省
+  // P1-2：使用 1 個飛輪護盾守護昨日斷點
+  const handleUseFlywheelShield = () => {
+    if (userMeta.freezesRemaining <= 0) return;
+    const targetHabit = activeHabits[0] || habits[0];
+    if (!targetHabit) return;
+
+    const nowIso = new Date().toISOString();
+    setLogs((prevLogs) => {
+      const base = normalizeLogEntry(prevLogs[yesterdayDate]);
+      return {
+        ...prevLogs,
+        [yesterdayDate]: {
+          ...base,
+          statuses: {
+            ...base.statuses,
+            [targetHabit.id]: 'freeze_used',
+          },
+          records: {
+            ...(base.records || {}),
+            [targetHabit.id]: {
+              date: yesterdayDate,
+              habitId: targetHabit.id,
+              status: 'freeze_used',
+              xpEarned: 0,
+              note: '使用飛輪護盾守護連續天數',
+              completedAt: nowIso,
+            },
+          },
+          updatedAt: nowIso,
+        },
+      };
+    });
+
+    setUserMeta((prev) => ({
+      ...prev,
+      freezesRemaining: Math.max(0, (prev.freezesRemaining || 0) - 1),
+      shieldDismissedDate: null,
+    }));
+
+    if (userMeta.celebrationSoundEnabled) {
+      playCelebrateChime('standard');
+    }
+    showToast('🛡️ 已使用 1 個飛輪護盾，成功守住連續飛輪天數！', 2600);
+  };
+
+  const handleDismissFlywheelShield = () => {
+    setUserMeta((prev) => ({
+      ...prev,
+      shieldDismissedDate: yesterdayDate,
+    }));
+    showToast('已溫柔重新起算飛輪，今天從一個小動作重新開始吧！', 2400);
+  };
+
+  // P1-2：暫停模式設定與手動解除
+  const handleSetPauseUntil = (untilDate) => {
+    if (!untilDate || untilDate < currentDate) return;
+    const range = enumerateDateRange(currentDate, untilDate);
+    setUserMeta((prev) => {
+      const mergedDates = Array.from(new Set([...(prev.pausedDates || []), ...range])).sort();
+      return {
+        ...prev,
+        pauseUntil: untilDate,
+        pausedDates: mergedDates,
+      };
+    });
+    markAutoSaved();
+    showToast(`已開啟休息暫停模式至 ${untilDate}，期間不會中斷飛輪`, 2600);
+  };
+
+  const handleClearPause = () => {
+    setUserMeta((prev) => ({
+      ...prev,
+      pauseUntil: null,
+      // 保留今日以前已實際休息的日期，僅移除未來尚未發生的暫停日
+      pausedDates: (prev.pausedDates || []).filter((d) => d <= currentDate),
+    }));
+    markAutoSaved();
+    showToast('已解除暫停模式，歡迎回來繼續轉動飛輪！', 2200);
+  };
+
+  // P1-4：熱力圖過去日期單鍵標記漏打原因
+  const handleQuickMarkMissReason = (targetDate, reasonId) => {
+    const nowIso = new Date().toISOString();
+    setLogs((prevLogs) => {
+      const base = normalizeLogEntry(prevLogs[targetDate]);
+      const nextStatuses = { ...base.statuses };
+      const nextRecords = { ...(base.records || {}) };
+
+      activeHabits.forEach((h) => {
+        const curr = nextStatuses[h.id];
+        if (curr !== 'standard' && curr !== 'fallback' && curr !== 'freeze_used') {
+          nextStatuses[h.id] = 'skipped';
+          nextRecords[h.id] = {
+            date: targetDate,
+            habitId: h.id,
+            status: 'skipped',
+            xpEarned: 0,
+            missReason: reasonId,
+            completedAt: nowIso,
+          };
+        }
+      });
+
+      return {
+        ...prevLogs,
+        [targetDate]: {
+          ...base,
+          statuses: nextStatuses,
+          records: nextRecords,
+          updatedAt: nowIso,
+        },
+      };
+    });
+
+    showToast(`已為 ${targetDate} 標記原因：${MISS_REASON_LABEL_MAP[reasonId]}`, 2000);
+  };
+
+  // P1-1：Onboarding 完成承諾與跳過
+  const handleSkipOnboarding = () => {
+    setUserMeta((prev) => ({
+      ...prev,
+      onboardingCompleted: true,
+      freezesRemaining: Math.max(prev.freezesRemaining ?? 2, 2),
+    }));
+    setManualOnboardingOpen(false);
+    showToast('隨時可從「今日打卡」直接開始，或至後台調整微習慣配方');
+  };
+
+  const handleCommitOnboarding = ({ wakeTargetTime, habits: committedHabits }) => {
+    setHabits(committedHabits);
+    setUserMeta((prev) => ({
+      ...prev,
+      onboardingCompleted: true,
+      freezesRemaining: Math.max(prev.freezesRemaining ?? 2, 2),
+      wakeTargetTime: normalizeWakeTime(wakeTargetTime),
+    }));
+    setManualOnboardingOpen(false);
+    navigateToTab('today');
+    if (userMeta.celebrationSoundEnabled) {
+      playCelebrateChime('standard');
+    }
+    showToast('🎉 已承諾飛輪目標！獲得 2 個飛輪護盾 🛡️', 2800);
+  };
+
+  const reflectionHabit = useMemo(
+    () =>
+      activeHabits.find((h) => h.linkedModule === 'reflection' || h.id === 'reflection') ||
+      habits.find((h) => h.linkedModule === 'reflection' || h.id === 'reflection') ||
+      null,
+    [activeHabits, habits]
+  );
+
+  // 更新睡前三行反省（P0-2）
   const updateReflection = (field, value) => {
     const nowIso = new Date().toISOString();
     setLogs((prevLogs) => {
       const base = normalizeLogEntry(prevLogs[selectedDate]);
+      const nextReflection = {
+        ...EMPTY_REFLECTION,
+        ...base.reflection,
+        [field]: value,
+      };
+      nextReflection.touched = nextReflection.line1;
+      nextReflection.wentWell = nextReflection.line2;
+      nextReflection.tomorrowOneThing = nextReflection.line3;
+      nextReflection.updatedAt = nowIso;
+
+      const nextStatuses = { ...base.statuses };
+      const nextRecords = { ...(base.records || {}) };
+
+      if (userMeta.autoCheckReflection && reflectionHabit && reflectionHabit.isActive !== false) {
+        const filled = countReflectionLines(nextReflection);
+        const currentSt = nextStatuses[reflectionHabit.id] || 'none';
+
+        if (filled === 3 && currentSt !== 'standard') {
+          nextStatuses[reflectionHabit.id] = 'standard';
+          nextRecords[reflectionHabit.id] = {
+            date: selectedDate,
+            habitId: reflectionHabit.id,
+            status: 'standard',
+            xpEarned: Number(reflectionHabit.standardXp) || 30,
+            completedAt: nowIso,
+          };
+        } else if (filled >= 1 && filled < 3 && currentSt === 'none') {
+          nextStatuses[reflectionHabit.id] = 'fallback';
+          nextRecords[reflectionHabit.id] = {
+            date: selectedDate,
+            habitId: reflectionHabit.id,
+            status: 'fallback',
+            xpEarned: Number(reflectionHabit.fallbackXp) || 15,
+            completedAt: nowIso,
+          };
+        }
+      }
+
       return {
         ...prevLogs,
         [selectedDate]: {
           ...base,
-          reflection: {
-            ...EMPTY_REFLECTION,
-            ...base.reflection,
-            [field]: value,
-          },
+          statuses: nextStatuses,
+          records: nextRecords,
+          reflection: nextReflection,
           updatedAt: nowIso,
         },
       };
     });
   };
 
-  // 明確存檔指定日期的打卡紀錄（寫入本機 + 雲端 Firestore 同步）
-  const handleSaveDayLog = async (targetDate = selectedDate) => {
-    const base = normalizeLogEntry(logs[targetDate]);
+  // 明確存檔指定日期的打卡紀錄
+  const persistDayLogArchive = async (targetDate, overrideEntry = null, customToastMsg = null) => {
+    const base = overrideEntry || normalizeLogEntry(logs[targetDate]);
     if (!hasLogContent(base)) {
       showToast('請先勾選至少一項微習慣或填寫反省再存檔', 2400);
       return;
@@ -560,10 +927,10 @@ export default function App() {
           },
         }));
         setLogSyncMode('firebase');
-        showToast(`已存檔並同步雲端：${targetDate}`, 2200);
+        showToast(customToastMsg || `已存檔並同步雲端：${targetDate}`, 2200);
       } catch {
         setLogSyncMode('local');
-        showToast(`已存檔於本機：${targetDate}（雲端暫無法連線）`, 2400);
+        showToast(customToastMsg || `已存檔於本機：${targetDate}（雲端暫無法連線）`, 2400);
       } finally {
         setIsSavingLog(false);
       }
@@ -571,10 +938,64 @@ export default function App() {
     }
 
     setIsSavingLog(false);
-    showToast(`已存檔 ${targetDate} 打卡紀錄`, 2000);
+    showToast(customToastMsg || `已存檔 ${targetDate} 打卡紀錄`, 2000);
   };
 
-  // 手動將全部打卡紀錄與雲端 Firestore 雙向同步
+  // P0-2 主按鈕：「儲存並完成今日反省打卡」
+  const handleSaveAndCheckReflection = async () => {
+    const base = normalizeLogEntry(logs[selectedDate]);
+    const filledCount = countReflectionLines(base.reflection);
+
+    if (filledCount === 0) {
+      showToast('請至少填寫 1 行反省筆記，即可一鍵完成反省打卡', 2400);
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const targetStatus = filledCount >= 3 ? 'standard' : 'fallback';
+    const nextStatuses = { ...base.statuses };
+    const nextRecords = { ...(base.records || {}) };
+
+    let earnedXpText = '';
+    if (reflectionHabit) {
+      const xpEarned =
+        targetStatus === 'standard'
+          ? Number(reflectionHabit.standardXp) || 30
+          : Number(reflectionHabit.fallbackXp) || 15;
+      nextStatuses[reflectionHabit.id] = targetStatus;
+      nextRecords[reflectionHabit.id] = {
+        date: selectedDate,
+        habitId: reflectionHabit.id,
+        status: targetStatus,
+        xpEarned,
+        completedAt: nowIso,
+      };
+      triggerCelebration(reflectionHabit.id, targetStatus);
+      earnedXpText =
+        targetStatus === 'standard'
+          ? `（標準版 +${xpEarned} XP）`
+          : `（降級版 +${xpEarned} XP）`;
+    }
+
+    const updatedEntry = {
+      ...base,
+      statuses: nextStatuses,
+      records: nextRecords,
+      reflection: {
+        ...base.reflection,
+        updatedAt: nowIso,
+      },
+      updatedAt: nowIso,
+      archivedAt: nowIso,
+    };
+
+    await persistDayLogArchive(
+      selectedDate,
+      updatedEntry,
+      `已儲存並完成反省打卡${earnedXpText} · ${pickCelebrateQuote()}`
+    );
+  };
+
   const handleSyncAllLogsToCloud = async () => {
     if (!isFirebaseConfigured || !db || user?.mode !== 'firebase' || !user?.uid) return;
     setIsSyncingLogs(true);
@@ -613,7 +1034,6 @@ export default function App() {
     }
   };
 
-  // 刪除指定日期打卡存檔
   const handleDeleteDayLog = async (dateKey) => {
     setLogs((prev) => {
       const next = { ...prev };
@@ -624,133 +1044,256 @@ export default function App() {
       try {
         await deleteDoc(doc(db, 'users', user.uid, 'daily_logs', dateKey));
       } catch {
-        // 忽略雲端刪除錯誤，不影響本機移除
+        // 忽略雲端刪除錯誤
       }
     }
     showToast(`已刪除 ${dateKey} 打卡紀錄`, 1800);
   };
 
-  // 匯出 JSON / CSV 與匯入還原
+  // 匯出 JSON / CSV 與匯入還原（P0-5）
   const handleExportJson = () => {
-    const { dayCount } = exportBackupJson({
+    const { filename, dayCount } = exportBackupJson({
+      userMeta,
       logs,
       habits,
       rewards,
       badges,
       redemptions,
+      versions,
       wakeTarget,
-      version: versions[0]?.version || 'v1.4.0',
+      version: versions[0]?.version || 'v2.0.0',
     });
-    showToast(`已匯出 JSON 備份（共 ${dayCount} 天紀錄）`, 2200);
+    showToast(`已匯出 ${filename}（含 ${dayCount} 天紀錄）`, 2400);
   };
 
   const handleExportCsv = () => {
     const { dayCount } = exportLogsCsv(logs, habits);
-    showToast(`已匯出 CSV 試算表（共 ${dayCount} 天紀錄）`, 2200);
+    showToast(`已匯出打卡紀錄 CSV（共 ${dayCount} 天紀錄）`, 2200);
   };
 
   const handleImportBackup = (parsed, mode, includeSettings) => {
     setLogs((prev) => mergeLogs(prev, parsed.logs, mode));
     if (includeSettings && parsed.extras) {
+      if (parsed.extras.userMeta) setUserMeta(parsed.extras.userMeta);
+      else if (parsed.extras.wakeTarget) {
+        setUserMeta((prev) => ({ ...prev, wakeTargetTime: normalizeWakeTime(parsed.extras.wakeTarget) }));
+      }
       if (parsed.extras.habits) setHabits(parsed.extras.habits);
       if (parsed.extras.rewards) setRewards(parsed.extras.rewards);
       if (parsed.extras.badges) setBadges(parsed.extras.badges);
       if (parsed.extras.redemptions) setRedemptions(parsed.extras.redemptions);
-      if (parsed.extras.wakeTarget) setWakeTarget(parsed.extras.wakeTarget);
+      if (parsed.extras.versions) setVersions(parsed.extras.versions);
     }
+    markAutoSaved();
     showToast(
       mode === 'replace'
-        ? `已覆蓋還原 ${parsed.dayCount} 天打卡紀錄`
-        : `已合併匯入 ${parsed.dayCount} 天打卡紀錄`,
+        ? `已完整還原備份資料（${parsed.dayCount} 天打卡紀錄）`
+        : `已合併匯入備份資料（${parsed.dayCount} 天打卡紀錄）`,
       2400
     );
   };
 
-  // 從歷史存檔跳轉至指定日期編輯/補登
+  const handleResetDemoData = () => {
+    setUserMeta({ ...DEFAULT_USER_META_V2, onboardingCompleted: true });
+    setHabits(DEFAULT_HABITS_V2.map((h) => ({ ...h })));
+    setLogs({});
+    setRewards(DEFAULT_REWARDS_V2.map((r) => ({ ...r })));
+    setBadges(DEFAULT_BADGES_V2.map((b) => ({ ...b })));
+    setRedemptions([]);
+    setVersions(DEFAULT_VERSIONS_V2.map((v) => ({ ...v })));
+    setSelectedDate(todayStr());
+    markAutoSaved();
+    showToast('已重置為預設示範資料', 2200);
+  };
+
   const handleEditDateFromArchive = (dateKey) => {
     setSelectedDate(dateKey);
-    setActiveTab('today');
+    navigateToTab('today');
   };
 
-  // 兌換贈品
+  // 兌換贈品與切換「待享用 / 已核銷」（P0-6）
   const redeemReward = (reward) => {
-    if (stats.availableXp < reward.cost) return;
-    setRedemptions((prev) => [
-      {
-        id: Date.now().toString(),
-        rewardId: reward.id,
-        title: reward.title,
-        cost: Number(reward.cost),
-        date: currentDate,
-      },
-      ...prev,
-    ]);
-    showToast(`已兌換：${reward.title}`, 2200);
+    if (stats.availableXp < reward.costXp) return;
+    const record = {
+      id: Date.now().toString(),
+      rewardId: reward.id,
+      rewardNameSnapshot: reward.name,
+      costXp: Number(reward.costXp),
+      redeemedAt: new Date().toISOString(),
+      claimed: false,
+    };
+    setRedemptions((prev) => [record, ...prev]);
+    showToast(`已兌換：${reward.name}（-${reward.costXp} XP）`, 2200);
   };
 
-  // 後台修改習慣參數
+  const toggleRedemptionClaimed = (redemptionId) => {
+    let nextState = false;
+    setRedemptions((prev) =>
+      prev.map((r) => {
+        if (r.id !== redemptionId) return r;
+        nextState = !r.claimed;
+        return { ...r, claimed: nextState };
+      })
+    );
+    showToast(nextState ? '已標記為「已核銷」' : '已改回「待享用」', 1800);
+  };
+
+  // ==========================================
+  // 後台設定異動處理
+  // ==========================================
+  const handleUpdateWakeTarget = (nextTime) => {
+    const normalized = normalizeWakeTime(nextTime);
+    setUserMeta((prev) => ({ ...prev, wakeTargetTime: normalized }));
+    markAutoSaved();
+  };
+
+  const handleToggleAutoCheckReflection = (enabled) => {
+    setUserMeta((prev) => ({ ...prev, autoCheckReflection: Boolean(enabled) }));
+    markAutoSaved();
+  };
+
+  const handleToggleCelebrationSound = (enabled) => {
+    setUserMeta((prev) => ({ ...prev, celebrationSoundEnabled: Boolean(enabled) }));
+    if (enabled) playCelebrateChime('standard');
+    markAutoSaved();
+  };
+
   const handleUpdateHabit = (id, field, value) => {
+    setHabits((prev) =>
+      prev.map((h) => {
+        if (h.id !== id) return h;
+        if (field === 'standardXp' || field === 'fallbackXp') {
+          return { ...h, [field]: Math.max(0, Number(value) || 0) };
+        }
+        return { ...h, [field]: typeof value === 'string' ? normalizeTimeInText(value) : value };
+      })
+    );
+    markAutoSaved();
+  };
+
+  const handleAddHabit = (draft) => {
+    const nextHabit = {
+      id: `habit_${Date.now()}`,
+      title: normalizeTimeInText(draft.title),
+      anchor: normalizeTimeInText(draft.anchor),
+      period: draft.period || 'morning',
+      standardDesc: normalizeTimeInText(draft.standardDesc),
+      fallbackDesc: normalizeTimeInText(draft.fallbackDesc),
+      standardXp: draft.standardXp,
+      fallbackXp: draft.fallbackXp,
+      linkedModule: null,
+      isActive: true,
+      archivedAt: null,
+      order: habits.length,
+      icon: draft.period === 'morning' ? 'sun' : draft.period === 'day' ? 'bike' : 'sparkles',
+    };
+    setHabits((prev) => [...prev, nextHabit]);
+    markAutoSaved();
+    showToast(`已新增微習慣：${nextHabit.title}`);
+  };
+
+  const handleToggleArchiveHabit = (id, archive) => {
     setHabits((prev) =>
       prev.map((h) =>
         h.id === id
           ? {
               ...h,
-              [field]: field === 'xpStandard' || field === 'xpFallback' ? Math.max(0, Number(value) || 0) : value,
+              isActive: !archive,
+              archivedAt: archive ? new Date().toISOString() : null,
             }
           : h
       )
     );
+    markAutoSaved();
+    showToast(archive ? '已封存微習慣（歷史 XP 已保留）' : '已重新啟用微習慣');
   };
 
-  // 後台新增 / 刪除獎勵
-  const handleAddReward = (e) => {
-    e.preventDefault();
-    if (!newRewardTitle.trim()) return;
+  const handleAddReward = (draft) => {
     setRewards((prev) => [
       ...prev,
       {
-        id: Date.now().toString(),
-        title: newRewardTitle.trim(),
-        cost: Math.max(10, Number(newRewardCost) || 100),
-        type: 'gift',
-        desc: newRewardDesc.trim() || '自訂獎勵項目',
+        id: `r_${Date.now()}`,
+        name: draft.name,
+        description: draft.description,
+        costXp: draft.costXp,
+        isActive: true,
       },
     ]);
-    setNewRewardTitle('');
-    setNewRewardCost(100);
-    setNewRewardDesc('');
+    markAutoSaved();
     showToast('已新增贈品項目');
+  };
+
+  const handleUpdateReward = (id, field, value) => {
+    setRewards((prev) =>
+      prev.map((r) =>
+        r.id === id
+          ? {
+              ...r,
+              [field]: field === 'costXp' ? Math.max(10, Number(value) || 10) : value,
+            }
+          : r
+      )
+    );
+    markAutoSaved();
   };
 
   const handleDeleteReward = (id) => {
     setRewards((prev) => prev.filter((r) => r.id !== id));
+    markAutoSaved();
+    showToast('已刪除贈品項目');
   };
 
-  // 後台新增 / 刪除獎章
-  const handleAddBadge = (e) => {
-    e.preventDefault();
-    if (!newBadgeName.trim()) return;
+  const handleAddBadge = (draft) => {
     setBadges((prev) => [
       ...prev,
       {
-        id: Date.now().toString(),
-        name: newBadgeName.trim(),
-        desc: newBadgeDesc.trim() || `累計獲得 ${Number(newBadgeReqXp) || 300} XP`,
-        reqXp: Number(newBadgeReqXp) || 300,
-        icon: newBadgeIcon || '🏅',
+        id: `b_${Date.now()}`,
+        emoji: draft.emoji,
+        name: draft.name,
+        conditionType: draft.conditionType,
+        threshold: draft.threshold,
+        description: draft.description,
       },
     ]);
-    setNewBadgeName('');
-    setNewBadgeDesc('');
-    setNewBadgeReqXp(300);
-    showToast('已新增獎章');
+    markAutoSaved();
+    showToast(`已新增獎章：${draft.name}`);
+  };
+
+  const handleUpdateBadge = (id, field, value) => {
+    setBadges((prev) =>
+      prev.map((b) => {
+        if (b.id !== id) return b;
+        if (field === 'threshold') {
+          const nextThreshold = Math.max(1, Number(value) || 1);
+          const autoDesc = BADGE_CONDITION_META[b.conditionType]?.formatDesc(nextThreshold);
+          const wasAuto = b.description === BADGE_CONDITION_META[b.conditionType]?.formatDesc(b.threshold);
+          return {
+            ...b,
+            threshold: nextThreshold,
+            description: wasAuto ? autoDesc : b.description,
+          };
+        }
+        if (field === 'conditionType') {
+          const nextCond = value;
+          return {
+            ...b,
+            conditionType: nextCond,
+            description: BADGE_CONDITION_META[nextCond]?.formatDesc(b.threshold) || b.description,
+          };
+        }
+        return { ...b, [field]: value };
+      })
+    );
+    markAutoSaved();
   };
 
   const handleDeleteBadge = (id) => {
     setBadges((prev) => prev.filter((b) => b.id !== id));
+    markAutoSaved();
+    showToast('已刪除獎章');
   };
 
-  // 後台版本更新 (Version Bump) — 優先寫入 Firestore app_versions，否則備援至 localStorage
+  // 後台版本更新 (Version Bump)
   const handleBumpVersion = async (bumpType) => {
     const nextVer = bumpSemver(versions[0]?.version || 'v1.0.0', bumpType);
     if (!nextVer) return;
@@ -782,7 +1325,6 @@ export default function App() {
     setBumpNote('');
   };
 
-  // Google 登入（Firebase Auth 優先，無設定時切換 Demo 模式）
   const handleGoogleLogin = async () => {
     if (isFirebaseConfigured && auth && googleProvider) {
       try {
@@ -818,18 +1360,29 @@ export default function App() {
       try {
         await firebaseSignOut(auth);
       } catch {
-        // ignore sign out error
+        // 忽略登出錯誤
       }
     }
     setUser(null);
   };
 
-  // 獎章解鎖判定
+  // 獎章解鎖判定（P0-4）
   const isBadgeUnlocked = (b) => {
-    if (b.reqCount && stats.totalCheckins >= b.reqCount) return true;
-    if (b.reqXp && stats.totalXp >= b.reqXp) return true;
-    if (b.reqLevel && stats.level >= b.reqLevel) return true;
-    return false;
+    const target = Math.max(1, Number(b.threshold) || 1);
+    switch (b.conditionType) {
+      case 'total_checkins':
+        return stats.totalCheckins >= target;
+      case 'total_xp':
+        return stats.totalXp >= target;
+      case 'level':
+        return stats.level >= target;
+      case 'streak_days':
+        return stats.flywheelStreak >= target;
+      case 'standard_count':
+        return stats.standardCount >= target;
+      default:
+        return false;
+    }
   };
 
   // 主題樣式 Token (日系莫蘭迪 & 護眼夜間)
@@ -841,7 +1394,7 @@ export default function App() {
     ? 'bg-[#171918] border-[#39423D] text-[#E6E2DC] placeholder-[#6B736E] focus:border-[#6B8E7B]'
     : 'bg-[#FAF8F4] border-[#DCD6C9] text-[#2D312E] placeholder-[#9BA09B] focus:border-[#6B8E7B]';
 
-  const latestVersion = versions[0]?.version || 'v1.4.0';
+  const latestVersion = versions[0]?.version || 'v2.0.0';
 
   const navItems = [
     { id: 'today', label: '今日打卡', icon: CheckCircle2 },
@@ -851,13 +1404,12 @@ export default function App() {
   ];
 
   const reflectionValues = activeLog.reflection || EMPTY_REFLECTION;
+  const filledReflectionLines = countReflectionLines(reflectionValues);
+  const reflectionStatus = reflectionHabit ? activeLog.statuses?.[reflectionHabit.id] || 'none' : 'none';
   const activeDayHasContent = hasLogContent(activeLog);
   const activeDayDirty = isDayDirty(activeLog);
-  const reflectionHabit = habits.find((h) => h.id === 'reflection');
-  const shouldRemindReflectionCheck =
-    Boolean(reflectionHabit) &&
-    hasReflectionText(activeLog) &&
-    (activeLog.statuses?.[reflectionHabit.id] || 'none') === 'none';
+
+  const shouldShowOnboarding = !userMeta.onboardingCompleted || manualOnboardingOpen;
 
   const handleStepDate = (delta) => {
     const next = offsetDateStr(delta, selectedDate);
@@ -867,12 +1419,29 @@ export default function App() {
   };
 
   return (
-    <div className={`min-h-screen transition-colors duration-300 ${theme} flex flex-col md:flex-row`}>
-      {/* 浮動 XP 提示 */}
+    <div className={`${darkMode ? 'dark' : ''} min-h-screen transition-colors duration-300 ${theme} flex flex-col md:flex-row overflow-x-hidden`}>
+      {/* P1-1：90 秒新手引導（Onboarding） */}
+      {shouldShowOnboarding && (
+        <OnboardingModal
+          darkMode={darkMode}
+          card={card}
+          subtleBg={subtleBg}
+          subText={subText}
+          inputCls={inputCls}
+          onSkip={handleSkipOnboarding}
+          onCommit={handleCommitOnboarding}
+        />
+      )}
+
+      {/* P0-3：Toast 定位於桌面底部中央、行動端底部導覽列上方，絕不遮擋右上角帳號卡與主要操作按鈕 */}
       {xpToast && (
-        <div className="fixed top-6 right-6 z-50 px-4 py-2 rounded-full bg-[#6B8E7B] text-white text-sm font-semibold shadow-lg flex items-center gap-1.5">
-          <Sparkles className="w-4 h-4" />
-          {xpToast}
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed z-50 left-1/2 -translate-x-1/2 bottom-20 md:bottom-6 max-w-[calc(100vw-2rem)] px-4 py-2.5 rounded-full bg-[#6B8E7B] text-white text-xs sm:text-sm font-semibold shadow-lg flex items-center gap-1.5"
+        >
+          <Sparkles className="w-4 h-4 shrink-0" />
+          <span className="truncate">{xpToast}</span>
         </div>
       )}
 
@@ -884,11 +1453,11 @@ export default function App() {
           <BrandLogo className="w-10 h-10 text-[#6B8E7B] shrink-0" />
           <div className="min-w-0">
             <h1 className="font-bold text-base tracking-tight truncate">微習慣飛輪</h1>
-            <p className={`text-xs truncate ${subText}`}>{latestVersion} · 低成本可反饋</p>
+            <p className={`text-xs truncate ${subText}`}>每天小一點，飛輪不斷電</p>
           </div>
         </div>
 
-        {/* 等級資訊卡 */}
+        {/* 等級與飛輪護盾資訊卡 */}
         <div className="p-4 mx-4 mt-4 rounded-2xl bg-[#6B8E7B]/10 border border-[#6B8E7B]/20">
           <div className="flex items-center justify-between text-xs font-semibold mb-1.5">
             <span className="text-[#6B8E7B]">Lv.{stats.level} {getLevelTitle(stats.level)}</span>
@@ -902,21 +1471,28 @@ export default function App() {
           </div>
           <div className="flex items-center justify-between mt-1.5">
             <p className={`text-[11px] ${subText}`}>再獲 {200 - stats.levelProgress} XP 升級</p>
-            <p className="text-[11px] font-medium text-[#D99B66] flex items-center gap-0.5">
-              <Flame className="w-3 h-3" /> {stats.flywheelStreak} 天飛輪
+            <p className="text-[11px] font-medium text-[#D99B66] flex items-center gap-1">
+              <span className="inline-flex items-center gap-0.5">
+                <Flame className="w-3 h-3" /> {stats.flywheelStreak} 天
+              </span>
+              <span>·</span>
+              <span title="飛輪護盾剩餘數量" className="text-[#5A788C] dark:text-[#9EC0D6] font-semibold">
+                🛡️ {userMeta.freezesRemaining}
+              </span>
             </p>
           </div>
         </div>
 
         {/* 導覽選單 */}
-        <nav className="flex-1 p-4 space-y-1.5">
+        <nav className="flex-1 p-4 space-y-1.5" aria-label="主導覽選單">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
             return (
               <button
                 key={item.id}
-                onClick={() => setActiveTab(item.id)}
+                type="button"
+                onClick={() => navigateToTab(item.id)}
                 className={`w-full flex items-center justify-between gap-3 px-4 py-3 rounded-xl text-sm font-medium transition cursor-pointer ${
                   active
                     ? 'bg-[#6B8E7B] text-white shadow-sm'
@@ -941,9 +1517,37 @@ export default function App() {
           })}
         </nav>
 
-        {/* 底部護眼切換 */}
-        <div className="p-4 border-t border-inherit space-y-2">
+        {/* 底部同步狀態、本機備份提醒與護眼切換（P2 預留） */}
+        <div className="p-4 border-t border-inherit space-y-2.5">
+          <div className={`flex items-center justify-between text-[11px] px-1 ${subText}`}>
+            <span>版本 {latestVersion}</span>
+            <span className="inline-flex items-center gap-1">
+              {isFirebaseConfigured && user?.mode === 'firebase' ? (
+                <>
+                  <Cloud className="w-3 h-3 text-[#6B8E7B]" /> 雲端同步中
+                </>
+              ) : (
+                <>
+                  <HardDrive className="w-3 h-3 text-[#D99B66]" /> 本機儲存
+                </>
+              )}
+            </span>
+          </div>
+
+          {!isFirebaseConfigured && stats.recordedDaysCount > 0 && (
+            <button
+              type="button"
+              onClick={handleExportJson}
+              className={`w-full flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-medium transition cursor-pointer ${subtleBg} ${subText} hover:opacity-85`}
+              title="未設定雲端同步時，建議定期下載 JSON 備份"
+            >
+              <Download className="w-3 h-3 text-[#D99B66]" />
+              本機模式 · 點此快速備份 JSON
+            </button>
+          )}
+
           <button
+            type="button"
             onClick={() => setDarkMode(!darkMode)}
             className={`w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border text-sm transition cursor-pointer ${card} hover:opacity-80`}
           >
@@ -961,19 +1565,25 @@ export default function App() {
           darkMode ? 'bg-[#212523]/95 border-[#313834]' : 'bg-white/95 border-[#E4DFD5]'
         }`}
       >
-        <div className="flex items-center gap-2.5">
-          <BrandLogo className="w-8 h-8 text-[#6B8E7B]" />
-          <div>
-            <div className="font-bold text-sm leading-tight">微習慣飛輪</div>
-            <div className={`text-[11px] ${subText}`}>
-              Lv.{stats.level} · {stats.availableXp} XP · {latestVersion}
+        <div className="flex items-center gap-2.5 min-w-0">
+          <BrandLogo className="w-8 h-8 text-[#6B8E7B] shrink-0" />
+          <div className="min-w-0">
+            <div className="font-bold text-sm leading-tight truncate flex items-center gap-1.5">
+              <span>微習慣飛輪</span>
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[#6D8A9E]/15 text-[#5A788C] dark:text-[#9EC0D6] font-semibold">
+                🛡️ {userMeta.freezesRemaining}
+              </span>
+            </div>
+            <div className={`text-[11px] truncate ${subText}`}>
+              每天小一點，飛輪不斷電 · Lv.{stats.level} ({stats.availableXp} XP)
             </div>
           </div>
         </div>
         <button
+          type="button"
           onClick={() => setDarkMode(!darkMode)}
           aria-label="切換護眼模式"
-          className={`p-2 rounded-xl border transition cursor-pointer ${card}`}
+          className={`p-2 rounded-xl border transition cursor-pointer shrink-0 ${card}`}
         >
           {darkMode ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-[#6B8E7B]" />}
         </button>
@@ -982,7 +1592,7 @@ export default function App() {
       {/* ==========================================
           主內容區
           ========================================== */}
-      <main className="flex-1 md:ml-64 pb-24 md:pb-12">
+      <main className="flex-1 md:ml-64 pb-24 md:pb-12 min-w-0">
         <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
           {/* 本機儲存空間異常提示 */}
           {storageError && (
@@ -1003,14 +1613,80 @@ export default function App() {
           )}
 
           {/* ----------------------------------------
-              分頁 1：今日打卡 (Today)
+              分頁 1：今日打卡 (/)
               ---------------------------------------- */}
           {activeTab === 'today' && (
             <>
+              {/* P1-2：自動飛輪護盾提示橫幅（當連續兩天未完成即將歸零且 freezesRemaining > 0 時顯示） */}
+              {stats.shieldRescueStreak > 0 && (
+                <section
+                  role="region"
+                  aria-label="飛輪護盾守護提示"
+                  className="p-4 sm:p-5 rounded-2xl border border-[#6D8A9E]/40 bg-[#6D8A9E]/12 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5"
+                >
+                  <div className="flex items-start gap-3">
+                    <div className="p-2.5 rounded-xl bg-[#6D8A9E] text-white shrink-0">
+                      <Shield className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="font-bold text-sm sm:text-base">
+                        要用 1 個飛輪護盾守住目前的 {stats.shieldRescueStreak} 天飛輪嗎？
+                      </h3>
+                      <p className={`text-xs mt-0.5 leading-relaxed ${subText}`}>
+                        目前剩餘 {userMeta.freezesRemaining} 個護盾。使用後將為昨日補上護盾凍結紀錄，連續天數立即恢復不斷！
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={handleUseFlywheelShield}
+                      className="px-4 py-2 rounded-xl bg-[#6D8A9E] text-white text-xs font-bold hover:opacity-90 transition cursor-pointer shadow-xs"
+                    >
+                      使用護盾（剩 {userMeta.freezesRemaining}）
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDismissFlywheelShield}
+                      className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer ${subtleBg} ${subText} hover:opacity-80`}
+                    >
+                      重新起算
+                    </button>
+                  </div>
+                </section>
+              )}
+
+              {/* P1-2：暫停模式（Pause Mode）柔和休息卡片 */}
+              {isPausedNow && (
+                <section className="p-4 sm:p-5 rounded-2xl border border-[#6D8A9E]/35 bg-[#6D8A9E]/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <div className="p-2.5 rounded-xl bg-[#6D8A9E]/20 text-[#5A788C] dark:text-[#9EC0D6] shrink-0">
+                      <PauseCircle className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="font-bold text-sm">
+                        好好休息充電中 · 飛輪暫停至 {userMeta.pauseUntil}
+                      </h3>
+                      <p className={`text-xs mt-0.5 leading-relaxed ${subText}`}>
+                        旅遊或生病休息也是長久習慣的一部分。暫停期間不計算漏打、不扣減你的 {stats.flywheelStreak} 天連續飛輪；若想隨時打卡也完全沒問題。
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleClearPause}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#6D8A9E] text-white text-xs font-semibold hover:opacity-90 transition cursor-pointer self-start sm:self-auto shrink-0"
+                  >
+                    <PlayCircle className="w-3.5 h-3.5" />
+                    手動解除暫停
+                  </button>
+                </section>
+              )}
+
               {/* 頂部問候、日期切換與當日進度 */}
               <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-                <div className="space-y-2">
-                  {/* 日期切換器（支援補登與回顧過去日期） */}
+                <div className="space-y-2 min-w-0">
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <div className={`inline-flex items-center rounded-xl border p-0.5 ${card}`}>
                       <button
@@ -1023,7 +1699,7 @@ export default function App() {
                         <ChevronLeft className="w-3.5 h-3.5" />
                       </button>
                       <label className="inline-flex items-center gap-1.5 px-2 text-xs font-medium cursor-pointer">
-                        <Calendar className="w-3.5 h-3.5 text-[#6B8E7B]" />
+                        <Calendar className="w-3.5 h-3.5 text-[#6B8E7B] shrink-0" />
                         <input
                           type="date"
                           value={selectedDate}
@@ -1064,7 +1740,7 @@ export default function App() {
                       </button>
                     )}
 
-                    <span className={`text-xs ${subText}`}>· 起床目標 {wakeTarget}</span>
+                    <span className={`text-xs font-mono ${subText}`}>· 起床目標 {wakeTarget}</span>
                   </div>
 
                   <h2 className="text-2xl sm:text-3xl font-bold tracking-tight">
@@ -1072,11 +1748,11 @@ export default function App() {
                   </h2>
                 </div>
 
-                <div className={`px-4 py-2.5 rounded-2xl border flex items-center gap-3 self-start sm:self-auto ${card}`}>
+                <div className={`px-4 py-2.5 rounded-2xl border flex items-center gap-3 self-start sm:self-auto shrink-0 ${card}`}>
                   <div className="text-right">
                     <div className={`text-[11px] ${subText}`}>{isViewingToday ? '今日完成率' : '當日完成率'}</div>
                     <div className="text-lg font-bold text-[#6B8E7B]">
-                      {stats.selectedDoneCount} / {habits.length} ({stats.completionRate}%)
+                      {stats.selectedDoneCount} / {activeHabits.length} ({stats.completionRate}%)
                     </div>
                   </div>
                   <div className="w-10 h-10 rounded-full bg-[#6B8E7B]/15 text-[#6B8E7B] flex items-center justify-center font-bold text-sm">
@@ -1089,7 +1765,7 @@ export default function App() {
               {!isViewingToday && (
                 <div className="px-4 py-3 rounded-2xl bg-[#D99B66]/15 border border-[#D99B66]/30 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-medium text-[#D99B66]">
-                    正在檢視 / 補登 {selectedDate}（{formatWeekday(selectedDate)}）的打卡紀錄，修改後請點擊下方「儲存此日紀錄」。
+                    正在檢視 / 補登 {selectedDate}（{formatWeekday(selectedDate)}）的打卡紀錄，修改後會自動儲存於本機。
                   </span>
                   <button
                     type="button"
@@ -1101,98 +1777,73 @@ export default function App() {
                 </div>
               )}
 
-              {/* 「不連斷兩天」回饋飛輪提示卡 */}
-              <section className={`p-4 sm:p-5 rounded-2xl border ${card}`}>
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="flex items-start gap-3">
-                    <div
-                      className={`p-2 rounded-xl shrink-0 ${
-                        stats.missedYesterdayAll
-                          ? 'bg-[#D99B66]/20 text-[#D99B66]'
-                          : 'bg-[#6B8E7B]/15 text-[#6B8E7B]'
-                      }`}
-                    >
-                      <RotateCcw className="w-5 h-5" />
-                    </div>
-                    <div>
-                      <h3 className="font-semibold text-sm flex items-center gap-2">
-                        不連斷兩天 · 回饋飛輪
-                        <span className="text-xs px-2 py-0.5 rounded-full bg-[#D99B66]/15 text-[#D99B66]">
-                          連續 {stats.flywheelStreak} 天
-                        </span>
-                      </h3>
-                      <p className={`text-xs mt-1 leading-relaxed ${subText}`}>
-                        {stats.missedYesterdayAll
-                          ? '昨天不小心停了一天沒關係！今天只要完成任何一項「降級版」就能守住飛輪不中斷。'
-                          : '狀態好就做標準版，太累就切換降級版——點擊右側日期方塊可快速回顧或補登。'}
-                      </p>
-                    </div>
-                  </div>
-                  {/* 近 7 天迷你狀態軌跡（可點擊切換日期） */}
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {stats.last7Days.map((d) => {
-                      const isSelected = d.key === selectedDate;
-                      return (
-                        <button
-                          key={d.key}
-                          type="button"
-                          onClick={() => setSelectedDate(d.key)}
-                          title={`${d.key}：完成 ${d.doneCount} 項${d.archived ? '（已存檔）' : ''}，點擊檢視`}
-                          className="flex flex-col items-center gap-1 cursor-pointer group"
-                        >
-                          <div
-                            className={`relative w-7 h-7 rounded-lg flex items-center justify-center text-[10px] font-bold transition ${
-                              d.state === 'full'
-                                ? 'bg-[#6B8E7B] text-white'
-                                : d.state === 'partial'
-                                ? 'bg-[#D99B66]/80 text-white'
-                                : `${subtleBg} ${subText}`
-                            } ${isSelected ? 'ring-2 ring-offset-1 ring-[#6B8E7B]' : 'group-hover:opacity-85'}`}
-                          >
-                            {d.state === 'full' ? '✓' : d.state === 'partial' ? '•' : ''}
-                            {d.archived && (
-                              <span
-                                className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-400 border border-white"
-                                aria-label="已存檔"
-                              />
-                            )}
-                          </div>
-                          <span className={`text-[10px] ${isSelected ? 'font-bold text-[#6B8E7B]' : subText}`}>
-                            {d.label}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              </section>
+              {/* P1-4：7 / 30 / 90 天飛輪熱力圖與漏打原因標記 */}
+              <FlywheelHeatmapCard
+                logs={logs}
+                activeHabits={activeHabits}
+                currentDate={currentDate}
+                selectedDate={selectedDate}
+                flywheelStreak={stats.flywheelStreak}
+                freezesRemaining={userMeta.freezesRemaining}
+                missedYesterdayAll={stats.missedYesterdayAll}
+                isPausedNow={isPausedNow}
+                pauseUntil={userMeta.pauseUntil}
+                pausedDatesSet={pausedDatesSet}
+                darkMode={darkMode}
+                card={card}
+                subtleBg={subtleBg}
+                subText={subText}
+                inputCls={inputCls}
+                onSelectDate={setSelectedDate}
+                onQuickMarkMissReason={handleQuickMarkMissReason}
+                onSetPauseUntil={handleSetPauseUntil}
+                onClearPause={handleClearPause}
+              />
 
-              {/* 每日微習慣打卡列表 */}
+              {/* 每日微習慣打卡列表（含三態打卡、Celebrate 動畫與連續 3 天阻力診斷快速微調） */}
               <section className="space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
                   <h3 className="font-bold text-base">每日微習慣</h3>
-                  <span className={`text-xs ${subText}`}>點擊卡片循環切換，或直接選擇版本</span>
+                  <span className={`text-xs ${subText}`}>支援標準版／降級版／今天跳過（不計 XP、不中斷飛輪）</span>
                 </div>
 
                 <div className="space-y-3">
-                  {habits.map((habit) => {
+                  {activeHabits.map((habit) => {
                     const status = activeLog.statuses?.[habit.id] || 'none';
+                    const rec = activeLog.records?.[habit.id];
                     const isStd = status === 'standard';
                     const isFb = status === 'fallback';
-                    const displayTitle = habit.id === 'wake_up' ? `${wakeTarget} 起床 + 見自然光` : habit.title;
+                    const isSkipped = status === 'skipped';
+                    const isFrozen = status === 'freeze_used';
+                    const displayTitle = formatHabitDisplayTitle(habit, wakeTarget);
+                    const periodBadge = HABIT_PERIOD_META[habit.period]?.shortLabel;
+                    const hasResistance = stats.resistanceHabitIds.has(habit.id);
+                    const isSkipMenuOpen = skipPickerHabitId === habit.id;
+                    const isQuickEditOpen = quickEditHabitId === habit.id;
+
+                    const animClass =
+                      celebrationAnim?.habitId === habit.id
+                        ? celebrationAnim.variant === 'standard'
+                          ? 'mhf-celebrate-standard'
+                          : 'mhf-celebrate-fallback'
+                        : '';
 
                     return (
                       <div
-                        key={habit.id}
-                        className={`p-4 sm:p-5 rounded-2xl border transition-all ${card} ${
+                        key={`${habit.id}-${celebrationAnim?.habitId === habit.id ? celebrationAnim.seq : 0}`}
+                        className={`p-4 sm:p-5 rounded-2xl border transition-all space-y-3 ${card} ${animClass} ${
                           isStd
                             ? 'ring-2 ring-[#6B8E7B]/50'
                             : isFb
                             ? 'ring-2 ring-[#D99B66]/50'
+                            : isFrozen
+                            ? 'ring-1 ring-[#6D8A9E]/50'
+                            : isSkipped
+                            ? 'ring-1 ring-[#8E9691]/45'
                             : ''
                         }`}
                       >
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
                           <div
                             onClick={() => toggleHabit(habit)}
                             role="button"
@@ -1206,6 +1857,10 @@ export default function App() {
                                   ? 'bg-[#6B8E7B] text-white'
                                   : isFb
                                   ? 'bg-[#D99B66] text-white'
+                                  : isFrozen
+                                  ? 'bg-[#6D8A9E] text-white'
+                                  : isSkipped
+                                  ? 'bg-[#8E9691]/30 text-[#616863] dark:text-[#C8D0CB]'
                                   : `${subtleBg} text-[#6B8E7B]`
                               }`}
                             >
@@ -1213,37 +1868,52 @@ export default function App() {
                             </div>
                             <div className="min-w-0">
                               <div className="flex items-center gap-2 flex-wrap">
-                                <h4 className={`font-semibold text-sm sm:text-base ${status !== 'none' ? 'opacity-90' : ''}`}>
+                                {periodBadge && (
+                                  <span className={`text-[10px] px-1.5 py-0.5 rounded-md font-medium ${subtleBg} ${subText}`}>
+                                    {periodBadge}
+                                  </span>
+                                )}
+                                <h4 className="font-semibold text-sm sm:text-base break-words">
                                   {displayTitle}
                                 </h4>
                                 {isStd && (
                                   <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#6B8E7B]/15 text-[#6B8E7B] font-semibold">
-                                    標準版 +{habit.xpStandard} XP
+                                    標準版 +{habit.standardXp} XP
                                   </span>
                                 )}
                                 {isFb && (
                                   <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#D99B66]/15 text-[#D99B66] font-semibold">
-                                    降級版 +{habit.xpFallback} XP
+                                    降級版 +{habit.fallbackXp} XP
+                                  </span>
+                                )}
+                                {isSkipped && (
+                                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#8E9691]/20 text-[#616863] dark:text-[#C8D0CB] font-semibold">
+                                    合理跳過{rec?.missReason ? ` · ${MISS_REASON_LABEL_MAP[rec.missReason]}` : ''}
+                                  </span>
+                                )}
+                                {isFrozen && (
+                                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#6D8A9E]/20 text-[#5A788C] dark:text-[#9EC0D6] font-semibold">
+                                    🛡️ 護盾守護
                                   </span>
                                 )}
                               </div>
-                              <p className={`text-xs mt-1 ${subText}`}>
-                                觸發：{habit.trigger}
+                              <p className={`text-xs mt-1 break-words ${subText}`}>
+                                錨點：{habit.anchor}
                               </p>
-                              <p className={`text-xs mt-0.5 ${subText}`}>
-                                降級版：{habit.fallback}
+                              <p className={`text-xs mt-0.5 break-words ${subText}`}>
+                                降級底線：{habit.fallbackDesc}
                               </p>
                             </div>
                           </div>
 
-                          {/* 標準版 / 降級版 / 未完成 直接切換按鈕 */}
-                          <div className="flex items-center gap-2 shrink-0">
+                          {/* 三態打卡操作列（標準版 / 降級版 / 今天跳過） */}
+                          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
                             <button
                               type="button"
                               onClick={() => setHabitStatus(habit, isStd ? 'none' : 'standard')}
                               className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition cursor-pointer flex items-center gap-1 ${
                                 isStd
-                                  ? 'bg-[#6B8E7B] text-white shadow-sm'
+                                  ? 'bg-[#6B8E7B] text-white shadow-xs'
                                   : `${subtleBg} ${subText} hover:opacity-80`
                               }`}
                             >
@@ -1255,53 +1925,237 @@ export default function App() {
                               onClick={() => setHabitStatus(habit, isFb ? 'none' : 'fallback')}
                               className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition cursor-pointer flex items-center gap-1 ${
                                 isFb
-                                  ? 'bg-[#D99B66] text-white shadow-sm'
+                                  ? 'bg-[#D99B66] text-white shadow-xs'
                                   : `${subtleBg} ${subText} hover:opacity-80`
                               }`}
                             >
                               <ShieldCheck className="w-3.5 h-3.5" />
                               降級版
                             </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isSkipped && !isSkipMenuOpen) {
+                                  setSkipPickerHabitId(habit.id);
+                                } else if (isSkipMenuOpen) {
+                                  setSkipPickerHabitId(null);
+                                } else {
+                                  setHabitStatus(habit, 'skipped');
+                                  setSkipPickerHabitId(habit.id);
+                                }
+                              }}
+                              className={`px-2.5 py-1.5 rounded-xl text-xs font-medium transition cursor-pointer flex items-center gap-1 ${
+                                isSkipped
+                                  ? 'bg-[#8E9691] text-white'
+                                  : `border ${card} ${subText} hover:opacity-80`
+                              }`}
+                              title="合理跳過（不計 XP、不中斷飛輪）"
+                            >
+                              <SkipForward className="w-3 h-3" />
+                              {isSkipped ? '已跳過' : '今天跳過'}
+                            </button>
                           </div>
                         </div>
+
+                        {/* 「今天跳過」選填原因摺疊列 */}
+                        {isSkipMenuOpen && (
+                          <div
+                            className={`p-3 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-xs ${
+                              darkMode ? 'bg-[#171918]/70 border-[#39423D]' : 'bg-[#FAF8F4] border-[#E4DFD5]'
+                            }`}
+                          >
+                            <span className={subText}>選填跳過原因（幫助日後回顧阻力）：</span>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {MISS_REASON_OPTIONS.map((r) => (
+                                <button
+                                  key={r.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setHabitStatus(habit, 'skipped', { missReason: r.id });
+                                    setSkipPickerHabitId(null);
+                                  }}
+                                  className={`px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer ${
+                                    rec?.missReason === r.id
+                                      ? 'bg-[#8E9691] text-white border-transparent'
+                                      : `${card} hover:opacity-80`
+                                  }`}
+                                >
+                                  {r.label}
+                                </button>
+                              ))}
+                              {isSkipped && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setHabitStatus(habit, 'none', { silentToast: true });
+                                    setSkipPickerHabitId(null);
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg text-rose-500 hover:bg-rose-500/10 font-medium cursor-pointer"
+                                >
+                                  取消跳過
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* P1-4：連續 3 天未達標阻力診斷溫和提示 + 一鍵開啟快速微調 */}
+                        {hasResistance && (
+                          <div className="p-3.5 rounded-xl bg-[#D99B66]/12 border border-[#D99B66]/30 space-y-3">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                              <p className="leading-relaxed font-medium">
+                                💡 這件事最近阻力好像有點大？要不要把標準版再縮小一半，或調整觸發錨點？
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setQuickEditHabitId(isQuickEditOpen ? null : habit.id)
+                                }
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#D99B66] text-white font-semibold hover:opacity-90 transition cursor-pointer self-start sm:self-auto shrink-0"
+                              >
+                                <SlidersHorizontal className="w-3.5 h-3.5" />
+                                {isQuickEditOpen ? '收起快速編輯' : '快速微調此習慣'}
+                              </button>
+                            </div>
+
+                            {isQuickEditOpen && (
+                              <div
+                                className={`p-3 rounded-xl border grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs ${
+                                  darkMode ? 'bg-[#171918]/80 border-[#39423D]' : 'bg-white border-[#E4DFD5]'
+                                }`}
+                              >
+                                <div>
+                                  <label
+                                    htmlFor={`qe-title-${habit.id}`}
+                                    className={`block text-[11px] font-semibold mb-1 ${subText}`}
+                                  >
+                                    標準版目標（建議縮小一半）
+                                  </label>
+                                  <input
+                                    id={`qe-title-${habit.id}`}
+                                    type="text"
+                                    value={habit.title}
+                                    onChange={(e) => handleUpdateHabit(habit.id, 'title', e.target.value)}
+                                    className={`w-full px-2.5 py-1.5 rounded-lg border text-xs outline-none ${inputCls}`}
+                                  />
+                                </div>
+                                <div>
+                                  <label
+                                    htmlFor={`qe-anchor-${habit.id}`}
+                                    className={`block text-[11px] font-semibold mb-1 ${subText}`}
+                                  >
+                                    觸發錨點
+                                  </label>
+                                  <input
+                                    id={`qe-anchor-${habit.id}`}
+                                    type="text"
+                                    value={habit.anchor}
+                                    onChange={(e) => handleUpdateHabit(habit.id, 'anchor', e.target.value)}
+                                    className={`w-full px-2.5 py-1.5 rounded-lg border text-xs outline-none ${inputCls}`}
+                                  />
+                                </div>
+                                <div>
+                                  <label
+                                    htmlFor={`qe-fb-${habit.id}`}
+                                    className={`block text-[11px] font-semibold mb-1 ${subText}`}
+                                  >
+                                    降級版底線
+                                  </label>
+                                  <div className="flex items-center gap-1.5">
+                                    <input
+                                      id={`qe-fb-${habit.id}`}
+                                      type="text"
+                                      value={habit.fallbackDesc}
+                                      onChange={(e) =>
+                                        handleUpdateHabit(habit.id, 'fallbackDesc', e.target.value)
+                                      }
+                                      className={`w-full px-2.5 py-1.5 rounded-lg border text-xs outline-none ${inputCls}`}
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setQuickEditHabitId(null);
+                                        showToast('已自動儲存微調後的習慣配方');
+                                      }}
+                                      className="px-2.5 py-1.5 rounded-lg bg-[#6B8E7B] text-white font-semibold shrink-0 cursor-pointer"
+                                    >
+                                      完成
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
                 </div>
               </section>
 
-              {/* 睡前三行反省 */}
-              <section className={`p-5 rounded-2xl border space-y-4 ${card}`}>
+              {/* P0-2：睡前三行反省 ↔ 打卡雙向聯動 */}
+              <section className={`p-4 sm:p-5 rounded-2xl border space-y-4 ${card}`}>
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5">
-                    <div className="p-2 rounded-xl bg-[#6B8E7B]/15 text-[#6B8E7B]">
+                    <div className="p-2 rounded-xl bg-[#6B8E7B]/15 text-[#6B8E7B] shrink-0">
                       <BookOpen className="w-4 h-4" />
                     </div>
                     <div>
                       <h3 className="font-bold text-sm sm:text-base">睡前三行反省</h3>
-                      <p className={`text-xs ${subText}`}>輸入即時暫存於本機 · 完成後點擊下方按鈕正式存檔</p>
+                      <p className={`text-xs ${subText}`}>
+                        已填 {filledReflectionLines} / 3 行 · 填寫 1～2 行可完成降級版，填滿 3 行完成標準版打卡
+                      </p>
                     </div>
                   </div>
-                  {shouldRemindReflectionCheck && (
-                    <button
-                      type="button"
-                      onClick={() => setHabitStatus(reflectionHabit, 'standard')}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#6B8E7B]/15 text-[#6B8E7B] text-xs font-semibold hover:bg-[#6B8E7B]/25 transition cursor-pointer self-start sm:self-auto"
+
+                  {reflectionHabit && (
+                    <span
+                      className={`inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-full font-semibold self-start sm:self-auto ${
+                        reflectionStatus === 'standard'
+                          ? 'bg-[#6B8E7B]/15 text-[#6B8E7B]'
+                          : reflectionStatus === 'fallback'
+                          ? 'bg-[#D99B66]/15 text-[#D99B66]'
+                          : `${subtleBg} ${subText}`
+                      }`}
                     >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      一鍵勾選「睡前三行反省」+{reflectionHabit.xpStandard} XP
-                    </button>
+                      {reflectionStatus === 'standard'
+                        ? `✓ 已完成標準版 (+${reflectionHabit.standardXp} XP)`
+                        : reflectionStatus === 'fallback'
+                        ? `✓ 已完成降級版 (+${reflectionHabit.fallbackXp} XP)`
+                        : userMeta.autoCheckReflection
+                        ? '輸入後自動聯動打卡'
+                        : '尚未完成反省打卡'}
+                    </span>
                   )}
                 </div>
+
                 <div className="space-y-3">
                   {[
-                    { key: 'line1', label: '1. 今天讓我心裡動一下的事', placeholder: '一抹晨光、一句溫暖的話、或一個小小的驚喜...' },
-                    { key: 'line2', label: '2. 做得還行的事', placeholder: '就算只是沒連斷兩天，也值得肯定自己...' },
-                    { key: 'line3', label: '3. 明天最想做成的一件小事', placeholder: '寫得具體又簡單，明天就能輕鬆啟動...' },
+                    {
+                      id: 'reflection-line1',
+                      key: 'line1',
+                      label: '1. 今天讓我心裡動一下的事',
+                      placeholder: '一抹晨光、一句溫暖的話、或一個小小的驚喜...',
+                    },
+                    {
+                      id: 'reflection-line2',
+                      key: 'line2',
+                      label: '2. 做得還行的事',
+                      placeholder: '就算只是沒連斷兩天，也值得肯定自己...',
+                    },
+                    {
+                      id: 'reflection-line3',
+                      key: 'line3',
+                      label: '3. 明天最想做成的一件小事',
+                      placeholder: '寫得具體又簡單，明天就能輕鬆啟動...',
+                    },
                   ].map((item) => (
                     <div key={item.key}>
-                      <label className="block text-xs font-semibold mb-1.5">{item.label}</label>
+                      <label htmlFor={item.id} className="block text-xs font-semibold mb-1.5">
+                        {item.label}
+                      </label>
                       <input
+                        id={item.id}
                         type="text"
                         value={reflectionValues[item.key] || ''}
                         onChange={(e) => updateReflection(item.key, e.target.value)}
@@ -1310,6 +2164,32 @@ export default function App() {
                       />
                     </div>
                   ))}
+                </div>
+
+                <div className="pt-2 border-t border-inherit flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <span className={`text-xs ${subText}`}>
+                    {filledReflectionLines >= 3
+                      ? '✨ 三行皆已填寫，點擊按鈕將以「標準版」完成反省打卡並存檔'
+                      : filledReflectionLines >= 1
+                      ? '🌱 已填寫部分內容，點擊按鈕將以「降級版」完成反省打卡並存檔'
+                      : '輸入任一行內容後，即可直接在此完成今日反省打卡'}
+                  </span>
+
+                  <button
+                    type="button"
+                    onClick={handleSaveAndCheckReflection}
+                    disabled={isSavingLog}
+                    className={`inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition cursor-pointer shrink-0 ${
+                      filledReflectionLines >= 3
+                        ? 'bg-[#6B8E7B] text-white hover:opacity-90 shadow-sm'
+                        : filledReflectionLines >= 1
+                        ? 'bg-[#D99B66] text-white hover:opacity-90 shadow-sm'
+                        : `${subtleBg} ${subText} hover:opacity-80`
+                    }`}
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    {isViewingToday ? '儲存並完成今日反省打卡' : `儲存並完成 ${selectedDate} 反省打卡`}
+                  </button>
                 </div>
               </section>
 
@@ -1338,8 +2218,8 @@ export default function App() {
                           ? `${selectedDate} 打卡紀錄已存檔`
                           : activeDayDirty
                           ? activeLog.archivedAt
-                            ? '有未存檔的新變更'
-                            : '草稿已自動暫存 · 尚未正式存檔'
+                            ? '有未存檔的新變更（已自動暫存）'
+                            : '已自動儲存於本機 · 可正式封存本日紀錄'
                           : '尚無打卡內容'}
                       </h3>
                       {activeLog.syncedAt && !activeDayDirty && (
@@ -1361,7 +2241,7 @@ export default function App() {
                 <div className="flex items-center gap-2 shrink-0 flex-wrap">
                   <button
                     type="button"
-                    onClick={() => handleSaveDayLog(selectedDate)}
+                    onClick={() => persistDayLogArchive(selectedDate)}
                     disabled={isSavingLog || !activeDayHasContent}
                     className={`inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition ${
                       !activeDayHasContent
@@ -1383,7 +2263,7 @@ export default function App() {
 
                   <button
                     type="button"
-                    onClick={() => setActiveTab('archive')}
+                    onClick={() => navigateToTab('archive')}
                     className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm font-medium transition cursor-pointer ${card} hover:opacity-80`}
                   >
                     <Archive className="w-4 h-4 text-[#6B8E7B]" />
@@ -1395,7 +2275,7 @@ export default function App() {
           )}
 
           {/* ----------------------------------------
-              分頁 2：每日打卡存檔 (Archive)
+              分頁 2：每日打卡存檔 (/archive)
               ---------------------------------------- */}
           {activeTab === 'archive' && (
             <ArchiveTab
@@ -1420,18 +2300,18 @@ export default function App() {
               onSyncAllToCloud={handleSyncAllLogsToCloud}
               onGoToday={() => {
                 setSelectedDate(currentDate);
-                setActiveTab('today');
+                navigateToTab('today');
               }}
             />
           )}
 
           {/* ----------------------------------------
-              分頁 2：獎章與兌換 (Rewards)
+              分頁 3：獎章與兌換 (/rewards)
               ---------------------------------------- */}
           {activeTab === 'rewards' && (
             <>
               <div>
-                <h2 className="text-2xl font-bold tracking-tight">獎章與贈品兌換</h2>
+                <h2 className="text-2xl font-bold tracking-tight">獎章與兌換</h2>
                 <p className={`text-sm mt-1 ${subText}`}>把每天的微小進步，轉化為看得見的正向回饋。</p>
               </div>
 
@@ -1451,7 +2331,7 @@ export default function App() {
                   <div>
                     <p className={`text-xs ${subText}`}>累計總 XP</p>
                     <p className="text-2xl font-bold mt-0.5">{stats.totalXp}</p>
-                    <p className={`text-[11px] ${subText}`}>歷史累積</p>
+                    <p className={`text-[11px] ${subText}`}>歷史累積（兌換不扣減）</p>
                   </div>
                   <div>
                     <p className={`text-xs ${subText}`}>累計打卡</p>
@@ -1489,13 +2369,15 @@ export default function App() {
                           unlocked ? 'ring-1 ring-[#D99B66]/50' : 'opacity-60 grayscale'
                         }`}
                       >
-                        <div className="text-3xl shrink-0">{b.icon}</div>
+                        <div className="text-3xl shrink-0">{b.emoji}</div>
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
                             <h4 className="font-semibold text-sm truncate">{b.name}</h4>
                             {unlocked && <Check className="w-3.5 h-3.5 text-[#6B8E7B] shrink-0" />}
                           </div>
-                          <p className={`text-xs mt-0.5 ${subText}`}>{b.desc}</p>
+                          <p className={`text-xs mt-0.5 break-words ${subText}`}>
+                            {b.description || BADGE_CONDITION_META[b.conditionType]?.formatDesc(b.threshold)}
+                          </p>
                         </div>
                       </div>
                     );
@@ -1510,60 +2392,103 @@ export default function App() {
                   贈品兌換商店
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  {rewards.map((reward) => {
-                    const canAfford = stats.availableXp >= reward.cost;
-                    return (
-                      <div key={reward.id} className={`p-4 rounded-2xl border flex flex-col justify-between gap-4 ${card}`}>
-                        <div>
-                          <div className="flex items-start justify-between gap-2">
-                            <h4 className="font-semibold text-sm">{reward.title}</h4>
-                            <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-[#D99B66]/15 text-[#D99B66] shrink-0">
-                              {reward.cost} XP
-                            </span>
+                  {rewards
+                    .filter((r) => r.isActive !== false)
+                    .map((reward) => {
+                      const canAfford = stats.availableXp >= reward.costXp;
+                      return (
+                        <div key={reward.id} className={`p-4 rounded-2xl border flex flex-col justify-between gap-4 ${card}`}>
+                          <div>
+                            <div className="flex items-start justify-between gap-2">
+                              <h4 className="font-semibold text-sm break-words">{reward.name}</h4>
+                              <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-[#D99B66]/15 text-[#D99B66] shrink-0">
+                                {reward.costXp} XP
+                              </span>
+                            </div>
+                            <p className={`text-xs mt-1.5 break-words ${subText}`}>{reward.description}</p>
                           </div>
-                          <p className={`text-xs mt-1.5 ${subText}`}>{reward.desc}</p>
+                          <button
+                            type="button"
+                            onClick={() => redeemReward(reward)}
+                            disabled={!canAfford}
+                            className={`w-full py-2 rounded-xl text-xs font-semibold transition ${
+                              canAfford
+                                ? 'bg-[#6B8E7B] text-white hover:opacity-90 cursor-pointer'
+                                : `${subtleBg} ${subText} cursor-not-allowed`
+                            }`}
+                          >
+                            {canAfford ? '立即兌換' : `還差 ${reward.costXp - stats.availableXp} XP`}
+                          </button>
                         </div>
-                        <button
-                          onClick={() => redeemReward(reward)}
-                          disabled={!canAfford}
-                          className={`w-full py-2 rounded-xl text-xs font-semibold transition ${
-                            canAfford
-                              ? 'bg-[#6B8E7B] text-white hover:opacity-90 cursor-pointer'
-                              : `${subtleBg} ${subText} cursor-not-allowed`
-                          }`}
-                        >
-                          {canAfford ? '立即兌換' : `還差 ${reward.cost - stats.availableXp} XP`}
-                        </button>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
                 </div>
               </section>
 
-              {/* 兌換紀錄 */}
-              {redemptions.length > 0 && (
-                <section className={`p-5 rounded-2xl border space-y-3 ${card}`}>
-                  <h3 className="font-bold text-sm flex items-center gap-2">
+              {/* P0-6：兌換紀錄 */}
+              <section className={`p-5 rounded-2xl border space-y-3 ${card}`}>
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h3 className="font-bold text-base flex items-center gap-2">
                     <History className="w-4 h-4 text-[#6B8E7B]" />
-                    最近兌換紀錄
+                    兌換紀錄
                   </h3>
+                  {redemptions.length > 0 && (
+                    <span className={`text-xs ${subText}`}>
+                      點擊右側狀態標籤可切換「待享用／已核銷」
+                    </span>
+                  )}
+                </div>
+
+                {redemptions.length === 0 ? (
+                  <p className={`text-xs py-4 text-center ${subText}`}>
+                    目前尚無兌換紀錄。累積足夠可用 XP 後，就能在上方商店犒賞自己！
+                  </p>
+                ) : (
                   <div className="divide-y divide-inherit">
-                    {redemptions.slice(0, 10).map((r) => (
-                      <div key={r.id} className="py-2.5 flex items-center justify-between text-sm">
-                        <span>{r.title}</span>
-                        <span className={`text-xs ${subText}`}>
-                          -{r.cost} XP · {r.date}
-                        </span>
+                    {redemptions.map((r) => (
+                      <div
+                        key={r.id}
+                        className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm"
+                      >
+                        <div className="min-w-0">
+                          <span className={`font-medium break-words ${r.claimed ? 'line-through opacity-75' : ''}`}>
+                            {r.rewardNameSnapshot}
+                          </span>
+                          <div className={`text-xs mt-0.5 ${subText}`}>
+                            消耗 {r.costXp} XP · 兌換於 {formatRedeemDate(r.redeemedAt)}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 self-start sm:self-auto shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => toggleRedemptionClaimed(r.id)}
+                            className={`inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-semibold transition cursor-pointer ${
+                              r.claimed
+                                ? 'bg-[#6B8E7B]/15 text-[#6B8E7B] hover:bg-[#6B8E7B]/25'
+                                : 'bg-[#D99B66]/20 text-[#D99B66] hover:bg-[#D99B66]/30'
+                            }`}
+                          >
+                            {r.claimed ? (
+                              <>
+                                <Check className="w-3.5 h-3.5" />
+                                已核銷
+                              </>
+                            ) : (
+                              '待享用'
+                            )}
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </div>
-                </section>
-              )}
+                )}
+              </section>
             </>
           )}
 
           {/* ----------------------------------------
-              分頁 3：後台管理 (Admin)
+              分頁 4：後台管理 (/admin)
               ---------------------------------------- */}
           {activeTab === 'admin' && (
             <>
@@ -1573,7 +2498,7 @@ export default function App() {
                   <p className={`text-sm mt-1 ${subText}`}>儀表板數據、習慣與獎勵設定，以及版本更新記錄。</p>
                 </div>
                 {user ? (
-                  <div className={`px-3.5 py-2 rounded-xl border flex items-center gap-3 ${card}`}>
+                  <div className={`px-3.5 py-2 rounded-xl border flex items-center gap-3 self-start sm:self-auto ${card}`}>
                     <div className="text-right">
                       <div className="text-xs font-semibold flex items-center justify-end gap-1.5">
                         {user.name}
@@ -1584,14 +2509,16 @@ export default function App() {
                               : 'bg-[#D99B66]/15 text-[#D99B66]'
                           }`}
                         >
-                          {user.mode === 'firebase' ? 'Google 雲端' : 'Demo'}
+                          {user.mode === 'firebase' ? 'Google 雲端' : '示範模式'}
                         </span>
                       </div>
                       <div className={`text-[11px] ${subText}`}>{user.email}</div>
                     </div>
                     <button
+                      type="button"
                       onClick={handleLogout}
                       title="登出"
+                      aria-label="登出後台"
                       className={`p-2 rounded-lg transition cursor-pointer ${subtleBg} hover:opacity-80`}
                     >
                       <LogOut className="w-4 h-4" />
@@ -1614,6 +2541,7 @@ export default function App() {
                     </p>
                   </div>
                   <button
+                    type="button"
                     onClick={handleGoogleLogin}
                     disabled={authLoading}
                     className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#6B8E7B] text-white text-sm font-semibold hover:opacity-90 transition cursor-pointer"
@@ -1624,8 +2552,7 @@ export default function App() {
                 </section>
               ) : (
                 <>
-                  {/* 後台子分頁切換 */}
-                  <div className={`inline-flex p-1 rounded-xl border ${card}`}>
+                  <div className={`inline-flex flex-wrap p-1 rounded-xl border gap-1 ${card}`}>
                     {[
                       { id: 'dashboard', label: '數據儀表板', icon: BarChart3 },
                       { id: 'settings', label: '參數與獎勵', icon: Settings },
@@ -1636,8 +2563,9 @@ export default function App() {
                       return (
                         <button
                           key={t.id}
+                          type="button"
                           onClick={() => setAdminSubTab(t.id)}
-                          className={`flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium transition cursor-pointer ${
+                          className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs sm:text-sm font-medium transition cursor-pointer ${
                             active ? 'bg-[#6B8E7B] text-white' : `${subText} hover:opacity-80`
                           }`}
                         >
@@ -1665,13 +2593,13 @@ export default function App() {
                           <p className="text-2xl font-bold mt-1 text-[#D99B66]">{stats.flywheelStreak}</p>
                         </div>
                         <div className={`p-4 rounded-2xl border ${card}`}>
-                          <p className={`text-xs ${subText}`}>已兌換次數</p>
-                          <p className="text-2xl font-bold mt-1">{redemptions.length}</p>
+                          <p className={`text-xs ${subText}`}>飛輪護盾</p>
+                          <p className="text-2xl font-bold mt-1 text-[#6D8A9E]">🛡️ {userMeta.freezesRemaining}</p>
                         </div>
                       </div>
 
                       <div className={`p-5 rounded-2xl border ${card}`}>
-                        <h3 className="font-bold text-sm mb-4">近 14 天 XP 飛輪曲線</h3>
+                        <h3 className="font-bold text-sm mb-4">近 14 天 XP 飛輪統計</h3>
                         <div className="h-64 w-full">
                           <ResponsiveContainer width="100%" height="100%">
                             <BarChart data={stats.chartData}>
@@ -1694,170 +2622,39 @@ export default function App() {
                     </div>
                   )}
 
-                  {/* 子分頁 2：參數與獎勵設定 */}
+                  {/* 子分頁 2：參數與獎勵設定 + 資料管理 */}
                   {adminSubTab === 'settings' && (
-                    <div className="space-y-5">
-                      {/* 習慣目標設定 */}
-                      <section className={`p-5 rounded-2xl border space-y-4 ${card}`}>
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                          <h3 className="font-bold text-base">微習慣目標與 XP 參數</h3>
-                          <div className="flex items-center gap-2 text-xs">
-                            <span className={subText}>起床目標時間：</span>
-                            <input
-                              type="time"
-                              value={wakeTarget}
-                              onChange={(e) => setWakeTarget(e.target.value)}
-                              className={`px-2.5 py-1 rounded-lg border text-xs outline-none ${inputCls}`}
-                            />
-                          </div>
-                        </div>
-                        <div className="space-y-3">
-                          {habits.map((h) => (
-                            <div key={h.id} className={`p-4 rounded-xl border space-y-2.5 ${darkMode ? 'border-[#313834] bg-[#171918]/50' : 'border-[#E4DFD5] bg-[#FAF8F4]'}`}>
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                                <input
-                                  type="text"
-                                  value={h.title}
-                                  onChange={(e) => handleUpdateHabit(h.id, 'title', e.target.value)}
-                                  className={`px-3 py-1.5 rounded-lg border text-sm font-medium outline-none ${inputCls}`}
-                                  placeholder="習慣名稱"
-                                />
-                                <input
-                                  type="text"
-                                  value={h.fallback}
-                                  onChange={(e) => handleUpdateHabit(h.id, 'fallback', e.target.value)}
-                                  className={`px-3 py-1.5 rounded-lg border text-xs outline-none ${inputCls}`}
-                                  placeholder="降級版說明"
-                                />
-                              </div>
-                              <div className="flex items-center gap-4 text-xs">
-                                <label className="flex items-center gap-1.5">
-                                  <span className={subText}>標準版 XP：</span>
-                                  <input
-                                    type="number"
-                                    value={h.xpStandard}
-                                    onChange={(e) => handleUpdateHabit(h.id, 'xpStandard', e.target.value)}
-                                    className={`w-16 px-2 py-1 rounded-lg border text-xs outline-none ${inputCls}`}
-                                  />
-                                </label>
-                                <label className="flex items-center gap-1.5">
-                                  <span className={subText}>降級版 XP：</span>
-                                  <input
-                                    type="number"
-                                    value={h.xpFallback}
-                                    onChange={(e) => handleUpdateHabit(h.id, 'xpFallback', e.target.value)}
-                                    className={`w-16 px-2 py-1 rounded-lg border text-xs outline-none ${inputCls}`}
-                                  />
-                                </label>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      </section>
-
-                      {/* 贈品管理 */}
-                      <section className={`p-5 rounded-2xl border space-y-4 ${card}`}>
-                        <h3 className="font-bold text-base">贈品商店管理</h3>
-                        <form onSubmit={handleAddReward} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-                          <input
-                            type="text"
-                            value={newRewardTitle}
-                            onChange={(e) => setNewRewardTitle(e.target.value)}
-                            placeholder="贈品名稱"
-                            className={`sm:col-span-4 px-3 py-2 rounded-xl border text-sm outline-none ${inputCls}`}
-                          />
-                          <input
-                            type="text"
-                            value={newRewardDesc}
-                            onChange={(e) => setNewRewardDesc(e.target.value)}
-                            placeholder="簡短說明（選填）"
-                            className={`sm:col-span-4 px-3 py-2 rounded-xl border text-sm outline-none ${inputCls}`}
-                          />
-                          <input
-                            type="number"
-                            value={newRewardCost}
-                            onChange={(e) => setNewRewardCost(e.target.value)}
-                            min={10}
-                            className={`sm:col-span-2 px-3 py-2 rounded-xl border text-sm outline-none ${inputCls}`}
-                          />
-                          <button
-                            type="submit"
-                            className="sm:col-span-2 px-3 py-2 rounded-xl bg-[#6B8E7B] text-white text-sm font-semibold flex items-center justify-center gap-1 cursor-pointer hover:opacity-90"
-                          >
-                            <Plus className="w-4 h-4" /> 新增
-                          </button>
-                        </form>
-                        <div className="divide-y divide-inherit">
-                          {rewards.map((r) => (
-                            <div key={r.id} className="py-2.5 flex items-center justify-between gap-2 text-sm">
-                              <div>
-                                <span className="font-medium">{r.title}</span>
-                                <span className={`ml-2 text-xs ${subText}`}>{r.cost} XP</span>
-                              </div>
-                              <button
-                                onClick={() => handleDeleteReward(r.id)}
-                                className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-500/10 cursor-pointer"
-                                title="刪除贈品"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      </section>
-
-                      {/* 獎章管理 */}
-                      <section className={`p-5 rounded-2xl border space-y-4 ${card}`}>
-                        <h3 className="font-bold text-base">獎章牆管理</h3>
-                        <form onSubmit={handleAddBadge} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-                          <input
-                            type="text"
-                            value={newBadgeIcon}
-                            onChange={(e) => setNewBadgeIcon(e.target.value)}
-                            placeholder="圖示"
-                            className={`sm:col-span-2 px-3 py-2 rounded-xl border text-sm text-center outline-none ${inputCls}`}
-                          />
-                          <input
-                            type="text"
-                            value={newBadgeName}
-                            onChange={(e) => setNewBadgeName(e.target.value)}
-                            placeholder="獎章名稱"
-                            className={`sm:col-span-4 px-3 py-2 rounded-xl border text-sm outline-none ${inputCls}`}
-                          />
-                          <input
-                            type="number"
-                            value={newBadgeReqXp}
-                            onChange={(e) => setNewBadgeReqXp(e.target.value)}
-                            placeholder="所需 XP"
-                            className={`sm:col-span-3 px-3 py-2 rounded-xl border text-sm outline-none ${inputCls}`}
-                          />
-                          <button
-                            type="submit"
-                            className="sm:col-span-3 px-3 py-2 rounded-xl bg-[#D99B66] text-white text-sm font-semibold flex items-center justify-center gap-1 cursor-pointer hover:opacity-90"
-                          >
-                            <Plus className="w-4 h-4" /> 新增獎章
-                          </button>
-                        </form>
-                        <div className="divide-y divide-inherit">
-                          {badges.map((b) => (
-                            <div key={b.id} className="py-2.5 flex items-center justify-between gap-2 text-sm">
-                              <div className="flex items-center gap-2">
-                                <span>{b.icon}</span>
-                                <span className="font-medium">{b.name}</span>
-                                <span className={`text-xs ${subText}`}>{b.desc}</span>
-                              </div>
-                              <button
-                                onClick={() => handleDeleteBadge(b.id)}
-                                className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-500/10 cursor-pointer"
-                                title="刪除獎章"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      </section>
-                    </div>
+                    <AdminSettingsPanel
+                      habits={habits}
+                      rewards={rewards}
+                      badges={badges}
+                      userMeta={userMeta}
+                      lastAutoSavedAt={lastAutoSavedAt}
+                      darkMode={darkMode}
+                      card={card}
+                      subtleBg={subtleBg}
+                      subText={subText}
+                      inputCls={inputCls}
+                      onUpdateWakeTarget={handleUpdateWakeTarget}
+                      onToggleAutoCheckReflection={handleToggleAutoCheckReflection}
+                      onToggleCelebrationSound={handleToggleCelebrationSound}
+                      onSetPauseUntil={handleSetPauseUntil}
+                      onClearPause={handleClearPause}
+                      onReopenOnboarding={() => setManualOnboardingOpen(true)}
+                      onUpdateHabit={handleUpdateHabit}
+                      onAddHabit={handleAddHabit}
+                      onToggleArchiveHabit={handleToggleArchiveHabit}
+                      onAddReward={handleAddReward}
+                      onUpdateReward={handleUpdateReward}
+                      onDeleteReward={handleDeleteReward}
+                      onAddBadge={handleAddBadge}
+                      onUpdateBadge={handleUpdateBadge}
+                      onDeleteBadge={handleDeleteBadge}
+                      onExportJson={handleExportJson}
+                      onExportCsv={handleExportCsv}
+                      onImportBackup={handleImportBackup}
+                      onResetDemoData={handleResetDemoData}
+                    />
                   )}
 
                   {/* 子分頁 3：版本更新記錄 (Version Bump / Changelog) */}
@@ -1866,17 +2663,17 @@ export default function App() {
                       <section className={`p-5 rounded-2xl border space-y-4 ${card}`}>
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                           <div>
-                            <h3 className="font-bold text-base flex items-center gap-2">
-                              版本更新發布 (Version Bump)
+                            <h3 className="font-bold text-base flex items-center gap-2 flex-wrap">
+                              <span>版本更新發布 (Version Bump)</span>
                               <span className="text-xs px-2 py-0.5 rounded-full bg-[#6B8E7B]/15 text-[#6B8E7B]">
                                 目前 {latestVersion}
                               </span>
                             </h3>
                             <p className={`text-xs mt-1 ${subText}`}>
-                              填寫更新說明後，點擊 Major / Minor / Patch 即可快速升版並寫入時間軸。
+                              已預先備妥 v2.0.0 更新說明草稿，確認無誤後點擊「Major 升版」即可發布並寫入時間軸。
                             </p>
                           </div>
-                          <span className={`inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full ${subtleBg} ${subText}`}>
+                          <span className={`inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full self-start sm:self-auto ${subtleBg} ${subText}`}>
                             {versionSyncMode === 'firebase' ? (
                               <>
                                 <Cloud className="w-3.5 h-3.5 text-[#6B8E7B]" /> Firestore app_versions
@@ -1889,22 +2686,40 @@ export default function App() {
                           </span>
                         </div>
 
-                        <textarea
-                          rows={2}
-                          value={bumpNote}
-                          onChange={(e) => setBumpNote(e.target.value)}
-                          placeholder="請輸入這次版本的更新內容（例如：優化不連斷飛輪提示、調整贈品兌換介面）..."
-                          className={`w-full px-3.5 py-2.5 rounded-xl border text-sm outline-none resize-none ${inputCls}`}
-                        />
+                        <div>
+                          <div className="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
+                            <label htmlFor="version-bump-note" className="text-xs font-semibold">
+                              版本更新說明（已預載 v2.0.0 發布草稿，可自由修改）
+                            </label>
+                            {bumpNote !== V2_RELEASE_DRAFT_NOTE && (
+                              <button
+                                type="button"
+                                onClick={() => setBumpNote(V2_RELEASE_DRAFT_NOTE)}
+                                className="text-[11px] text-[#6B8E7B] font-semibold hover:underline cursor-pointer"
+                              >
+                                載入 v2.0.0 更新說明草稿
+                              </button>
+                            )}
+                          </div>
+                          <textarea
+                            id="version-bump-note"
+                            rows={4}
+                            value={bumpNote}
+                            onChange={(e) => setBumpNote(e.target.value)}
+                            placeholder="請輸入這次版本的更新內容..."
+                            className={`w-full px-3.5 py-2.5 rounded-xl border text-sm outline-none resize-y leading-relaxed ${inputCls}`}
+                          />
+                        </div>
 
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                           {[
-                            { type: 'Major', desc: '重大架構改版', cls: 'bg-rose-600/90 hover:bg-rose-600 text-white' },
+                            { type: 'Major', desc: '重大架構改版（推薦發布 v2.0.0）', cls: 'bg-rose-600/90 hover:bg-rose-600 text-white' },
                             { type: 'Minor', desc: '新增功能模組', cls: 'bg-[#6B8E7B] hover:opacity-90 text-white' },
                             { type: 'Patch', desc: '修復與微調', cls: 'bg-[#D99B66] hover:opacity-90 text-white' },
                           ].map((btn) => (
                             <button
                               key={btn.type}
+                              type="button"
                               onClick={() => handleBumpVersion(btn.type)}
                               className={`p-3 rounded-xl text-left transition cursor-pointer ${btn.cls}`}
                             >
@@ -1949,7 +2764,7 @@ export default function App() {
                                 </span>
                                 <span className={`text-xs ${subText}`}>{v.date}</span>
                               </div>
-                              <p className={`text-sm mt-1 leading-relaxed ${subText}`}>{v.note}</p>
+                              <p className={`text-sm mt-1 leading-relaxed break-words ${subText}`}>{v.note}</p>
                             </div>
                           ))}
                         </div>
@@ -1967,7 +2782,8 @@ export default function App() {
           手機版底部固定導覽列 (RWD: md 以下顯示)
           ========================================== */}
       <nav
-        className={`md:hidden fixed bottom-0 inset-x-0 z-30 border-t backdrop-blur-md grid grid-cols-4 ${
+        aria-label="行動版底部導覽列"
+        className={`md:hidden fixed bottom-0 inset-x-0 z-30 border-t backdrop-blur-md grid grid-cols-4 pb-[env(safe-area-inset-bottom)] ${
           darkMode ? 'bg-[#212523]/95 border-[#313834]' : 'bg-white/95 border-[#E4DFD5]'
         }`}
       >
@@ -1977,7 +2793,8 @@ export default function App() {
           return (
             <button
               key={item.id}
-              onClick={() => setActiveTab(item.id)}
+              type="button"
+              onClick={() => navigateToTab(item.id)}
               className={`relative py-2.5 flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition cursor-pointer ${
                 active ? 'text-[#6B8E7B]' : subText
               }`}
@@ -1990,7 +2807,7 @@ export default function App() {
                   </span>
                 )}
               </span>
-              <span>{item.label}</span>
+              <span className="truncate max-w-full px-1">{item.label}</span>
             </button>
           );
         })}

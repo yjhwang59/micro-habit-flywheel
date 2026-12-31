@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   body {
@@ -6,5 +7,57 @@
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+/* P1-3：即時慶祝微互動（僅在未開啟減少動態效果時播放 0.55s 柔和彈跳與晨曦光暈） */
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes mhf-celebrate-std {
+    0% {
+      transform: scale(1);
+      box-shadow: 0 0 0 0 rgba(107, 142, 123, 0.45);
+    }
+    35% {
+      transform: scale(1.016);
+      box-shadow: 0 0 0 8px rgba(107, 142, 123, 0.16);
+    }
+    100% {
+      transform: scale(1);
+      box-shadow: 0 0 0 0 rgba(107, 142, 123, 0);
+    }
+  }
+
+  @keyframes mhf-celebrate-fb {
+    0% {
+      transform: scale(1);
+      box-shadow: 0 0 0 0 rgba(217, 155, 102, 0.45);
+    }
+    35% {
+      transform: scale(1.014);
+      box-shadow: 0 0 0 8px rgba(217, 155, 102, 0.16);
+    }
+    100% {
+      transform: scale(1);
+      box-shadow: 0 0 0 0 rgba(217, 155, 102, 0);
+    }
+  }
+
+  .mhf-celebrate-standard {
+    animation: mhf-celebrate-std 0.55s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .mhf-celebrate-fallback {
+    animation: mhf-celebrate-fb 0.55s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
