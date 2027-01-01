@@ -5,7 +5,8 @@ import {
   Award, Sparkles, GitBranch, ShieldCheck, Calendar,
   Cloud, HardDrive, AlertCircle, Check, Archive, Save,
   ChevronLeft, ChevronRight, Clock, X, Shield, PauseCircle,
-  PlayCircle, SlidersHorizontal, SkipForward, Download
+  PlayCircle, SlidersHorizontal, SkipForward, Download,
+  KeyRound, UploadCloud
 } from 'lucide-react';
 import {
   ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid
@@ -15,11 +16,20 @@ import { collection, addDoc, getDocs, query, orderBy, doc, setDoc, deleteDoc } f
 import { auth, db, googleProvider, isFirebaseConfigured } from './firebase';
 import ArchiveTab from './components/ArchiveTab';
 import AdminSettingsPanel from './components/AdminSettingsPanel';
+import AdminTab from './components/AdminTab';
 import OnboardingModal from './components/OnboardingModal';
 import FlywheelHeatmapCard, {
   MISS_REASON_LABEL_MAP,
   MISS_REASON_OPTIONS,
 } from './components/FlywheelHeatmapCard';
+import {
+  PERMISSIONS,
+  ROLE_LABELS,
+  ROLES,
+  getRoleLimits,
+  hasPermission,
+} from '../shared/rbac';
+import { api } from './utils/api';
 import {
   BADGE_CONDITION_META,
   DEFAULT_BADGES_V2,
@@ -89,11 +99,12 @@ const BrandLogo = ({ className = 'w-9 h-9' }) => (
 );
 
 // ==========================================
-// 2. URL 路由對應（P0-1：支援 /、/archive、/rewards、/admin 與瀏覽器上下頁）
+// 2. URL 路由對應（支援 /、/archive、/habits、/rewards、/admin 與瀏覽器上下頁）
 // ==========================================
 const TAB_TO_PATH = {
   today: '/',
   archive: '/archive',
+  habits: '/habits',
   rewards: '/rewards',
   admin: '/admin',
 };
@@ -104,6 +115,7 @@ const parseRouteFromLocation = () => {
   const candidate = rawHash.startsWith('/') ? rawHash : window.location.pathname;
   const clean = candidate.replace(/\/+$/, '') || '/';
 
+  if (clean === '/habits' || clean === '/settings') return { tab: 'habits', normalizedPath: '/habits' };
   if (clean === '/rewards') return { tab: 'rewards', normalizedPath: '/rewards' };
   if (clean === '/admin' || clean.startsWith('/admin/')) return { tab: 'admin', normalizedPath: '/admin' };
   if (clean === '/archive') return { tab: 'archive', normalizedPath: '/archive' };
@@ -190,12 +202,30 @@ export default function App() {
 
   // 主題與 URL 路由導覽
   const [darkMode, setDarkMode] = useState(() => loadState('mhf_dark', false));
-  const [activeTab, setActiveTab] = useState(() => parseRouteFromLocation().tab); // today | archive | rewards | admin
+  const [activeTab, setActiveTab] = useState(() => parseRouteFromLocation().tab); // today | archive | habits | rewards | admin
+  const [habitsSubTab, setHabitsSubTab] = useState('settings'); // settings | dashboard
   const [adminSubTab, setAdminSubTab] = useState('dashboard'); // dashboard | settings | changelog
 
-  // 登入狀態（Firebase Auth 或 Demo 模式）
+  // Cloudflare Worker RBAC 認證狀態（guest | member | friend | admin）
+  const [cfRole, setCfRole] = useState(ROLES.GUEST);
+  const [cfUser, setCfUser] = useState(null);
+  const [cfOauthConfigured, setCfOauthConfigured] = useState(false);
+  const [cfApiAvailable, setCfApiAvailable] = useState(false);
+  const [cfStateLoaded, setCfStateLoaded] = useState(false);
+  const [pendingInvite, setPendingInvite] = useState('');
+  const [inviteInput, setInviteInput] = useState('');
+  const [redeemingInvite, setRedeemingInvite] = useState(false);
+  const [guestMigrationBanner, setGuestMigrationBanner] = useState(null);
+  const [migratingGuest, setMigratingGuest] = useState(false);
+  const d1SyncTimerRef = useRef(null);
+
+  // 相容原有 Firebase Auth 狀態（選用）
   const [user, setUser] = useState(() => loadState('mhf_user', null));
   const [authLoading, setAuthLoading] = useState(false);
+
+  const isCloudD1Mode = Boolean(cfUser && hasPermission(cfRole, PERMISSIONS.CLOUD_SYNC));
+  const isAdminRole = hasPermission(cfRole, PERMISSIONS.USER_MANAGE);
+  const roleLimits = getRoleLimits(cfRole);
 
   // V2 核心資料（Local-First，自動同步至 localStorage）
   const [userMeta, setUserMeta] = useState(() => boot.userMeta);
@@ -363,7 +393,123 @@ export default function App() {
 
   useEffect(() => () => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    if (d1SyncTimerRef.current) clearTimeout(d1SyncTimerRef.current);
   }, []);
+
+  // Cloudflare Worker RBAC 啟動驗證、?invite= 處理與 Cloudflare D1 雲端狀態載入
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    let active = true;
+    const params = new URLSearchParams(window.location.search);
+    const inviteFromUrl = (params.get('invite') || '').trim().toUpperCase();
+    const authParam = params.get('auth');
+    const authError = params.get('auth_error');
+
+    if (inviteFromUrl) {
+      setPendingInvite(inviteFromUrl);
+      setInviteInput(inviteFromUrl);
+    }
+
+    if (authParam || authError) {
+      const cleanUrl = new URL(window.location.href);
+      cleanUrl.searchParams.delete('auth');
+      cleanUrl.searchParams.delete('auth_error');
+      if (authParam === 'invited') cleanUrl.searchParams.delete('invite');
+      window.history.replaceState({}, '', cleanUrl.pathname + cleanUrl.search);
+    }
+
+    (async () => {
+      const [meRes, verRes] = await Promise.all([api.getMe(), api.getVersions()]);
+      if (!active) return;
+
+      if (verRes.ok && Array.isArray(verRes.data?.versions) && verRes.data.versions.length > 0) {
+        setVersions(verRes.data.versions);
+        setVersionSyncMode('d1');
+      }
+
+      if (meRes.ok) {
+        setCfApiAvailable(true);
+        setCfOauthConfigured(Boolean(meRes.data.oauthConfigured));
+
+        if (meRes.data.suspended) {
+          setCfRole(ROLES.GUEST);
+          setCfUser(null);
+          showToast('此帳號已被停用，目前為本機訪客模式', 3500);
+        } else if (meRes.data.authenticated && meRes.data.user) {
+          setCfRole(meRes.data.role || ROLES.MEMBER);
+          setCfUser(meRes.data.user);
+          setLogSyncMode('d1');
+
+          const v2Res = await api.getMyV2State();
+          if (active && v2Res.ok) {
+            if (v2Res.data?.state) {
+              const s = v2Res.data.state;
+              if (s.userMeta) setUserMeta((prev) => ({ ...prev, ...s.userMeta }));
+              if (Array.isArray(s.habits) && s.habits.length > 0) setHabits(s.habits);
+              if (s.logs && typeof s.logs === 'object') setLogs(s.logs);
+              if (Array.isArray(s.rewards)) setRewards(s.rewards);
+              if (Array.isArray(s.badges)) setBadges(s.badges);
+              if (Array.isArray(s.redemptions)) setRedemptions(s.redemptions);
+
+              // 若本機仍有未合併的訪客打卡紀錄，提示一鍵合併
+              const localLogs = loadState('mhf_logs', {});
+              const localDays = Object.entries(localLogs || {}).filter(
+                ([k, v]) => hasLogContent(v) && !s.logs?.[k]
+              ).length;
+              const dismissed = loadState(`mhf_guest_migrated_${meRes.data.user.id}`, false);
+              if (!dismissed && localDays > 0) {
+                setGuestMigrationBanner({ dayCount: localDays });
+              }
+            }
+            setCfStateLoaded(true);
+          }
+
+          if (authParam === 'invited') {
+            showToast('歡迎加入！已以好友邀請碼升級並啟用 Cloudflare D1 雲端同步', 3200);
+          } else if (authParam === 'success') {
+            showToast(`歡迎回來，${meRes.data.user.name}！`, 2400);
+          }
+        } else {
+          setCfRole(ROLES.GUEST);
+          setCfUser(null);
+        }
+      } else {
+        setCfApiAvailable(false);
+        setCfRole(ROLES.GUEST);
+        setCfUser(null);
+      }
+
+      if (authError) {
+        const errorMap = {
+          oauth_not_configured: '站長尚未設定 Google OAuth 金鑰，目前可先以訪客本機模式完整使用',
+          oauth_cancelled: '已取消 Google 登入',
+          invalid_state: '登入驗證已逾時，請再試一次',
+          account_suspended: '此帳號已被停用，請聯繫站長',
+        };
+        showToast(errorMap[authError] || '登入失敗，請稍後再試', 3500);
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [showToast]);
+
+  // 登入 Cloudflare D1 模式後，防抖動自動同步 V2 完整個人狀態至 /api/me/v2-state
+  useEffect(() => {
+    if (!isCloudD1Mode || !cfStateLoaded) return undefined;
+    if (d1SyncTimerRef.current) clearTimeout(d1SyncTimerRef.current);
+    d1SyncTimerRef.current = setTimeout(() => {
+      api.saveMyV2State({ userMeta, habits, logs, rewards, badges, redemptions }).then((res) => {
+        if (res.ok) {
+          setLogSyncMode('d1');
+        }
+      });
+    }, 900);
+    return () => {
+      if (d1SyncTimerRef.current) clearTimeout(d1SyncTimerRef.current);
+    };
+  }, [isCloudD1Mode, cfStateLoaded, userMeta, habits, logs, rewards, badges, redemptions]);
 
   const currentDate = todayStr();
   const yesterdayDate = offsetDateStr(-1);
@@ -913,6 +1059,28 @@ export default function App() {
     }
     setStorageError(null);
 
+    if (isCloudD1Mode) {
+      const res = await api.saveMyV2State({ userMeta, habits, logs: nextLogs, rewards, badges, redemptions });
+      setIsSavingLog(false);
+      if (res.ok) {
+        const syncedAt = res.data.syncedAt || nowIso;
+        setLogs((prev) => ({
+          ...prev,
+          [targetDate]: {
+            ...normalizeLogEntry(prev[targetDate]),
+            archivedAt: nowIso,
+            updatedAt: nowIso,
+            syncedAt,
+          },
+        }));
+        setLogSyncMode('d1');
+        showToast(customToastMsg || `已存檔並同步 Cloudflare D1：${targetDate}`, 2200);
+      } else {
+        showToast(customToastMsg || `已存檔於本機：${targetDate}（${res.message || '雲端暫無法連線'}）`, 2400);
+      }
+      return;
+    }
+
     if (isFirebaseConfigured && db && user?.mode === 'firebase' && user?.uid) {
       try {
         const syncedEntry = { ...archivedEntry, syncedAt: nowIso };
@@ -1172,6 +1340,10 @@ export default function App() {
   };
 
   const handleAddHabit = (draft) => {
+    if (activeHabits.length >= roleLimits.maxActiveHabits) {
+      showToast(`目前角色（${ROLE_LABELS[cfRole] || '訪客'}）最多可同時啟用 ${roleLimits.maxActiveHabits} 項微習慣`, 2600);
+      return;
+    }
     const nextHabit = {
       id: `habit_${Date.now()}`,
       title: normalizeTimeInText(draft.title),
@@ -1193,6 +1365,10 @@ export default function App() {
   };
 
   const handleToggleArchiveHabit = (id, archive) => {
+    if (!archive && activeHabits.length >= roleLimits.maxActiveHabits) {
+      showToast(`已達目前角色啟用上限（${roleLimits.maxActiveHabits} 項），請先封存其他習慣`, 2600);
+      return;
+    }
     setHabits((prev) =>
       prev.map((h) =>
         h.id === id
@@ -1356,6 +1532,17 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    if (isCloudD1Mode) {
+      await api.logout();
+      setCfUser(null);
+      setCfRole(ROLES.GUEST);
+      setCfStateLoaded(false);
+      setGuestMigrationBanner(null);
+      setLogSyncMode('local');
+      if (activeTab === 'admin') navigateToTab('today');
+      showToast('已登出並切回本機訪客模式');
+      return;
+    }
     if (isFirebaseConfigured && auth && user?.mode === 'firebase') {
       try {
         await firebaseSignOut(auth);
@@ -1364,6 +1551,56 @@ export default function App() {
       }
     }
     setUser(null);
+  };
+
+  const handleCfGoogleLogin = () => {
+    window.location.href = api.getGoogleLoginUrl(pendingInvite || inviteInput.trim());
+  };
+
+  const handleRedeemInvite = async (e) => {
+    e.preventDefault();
+    if (!inviteInput.trim()) return;
+    setRedeemingInvite(true);
+    const res = await api.redeemInvite(inviteInput.trim());
+    setRedeemingInvite(false);
+    if (!res.ok) {
+      showToast(res.message || '邀請碼無效', 2600);
+      return;
+    }
+    setCfRole(res.data.role);
+    setCfUser((prev) => (prev ? { ...prev, role: res.data.role } : prev));
+    setInviteInput('');
+    setPendingInvite('');
+    showToast(`升級成功！您現在已是「${ROLE_LABELS[res.data.role]}」`, 2600);
+  };
+
+  const handleMigrateGuestToCloud = async () => {
+    if (!isCloudD1Mode || !cfUser) return;
+    setMigratingGuest(true);
+    const localLogs = loadState('mhf_logs', {});
+    const mergedLogs = mergeLogs(logs, localLogs, 'merge');
+    setLogs(mergedLogs);
+    const res = await api.saveMyV2State({
+      userMeta,
+      habits,
+      logs: mergedLogs,
+      rewards,
+      badges,
+      redemptions,
+    });
+    setMigratingGuest(false);
+    if (res.ok) {
+      saveState(`mhf_guest_migrated_${cfUser.id}`, true);
+      setGuestMigrationBanner(null);
+      showToast('已成功將本機訪客紀錄合併同步至 Cloudflare D1！', 2800);
+    } else {
+      showToast(res.message || '合併同步失敗，請稍後重試', 2600);
+    }
+  };
+
+  const handleDismissGuestMigration = () => {
+    if (cfUser?.id) saveState(`mhf_guest_migrated_${cfUser.id}`, true);
+    setGuestMigrationBanner(null);
   };
 
   // 獎章解鎖判定（P0-4）
@@ -1394,13 +1631,15 @@ export default function App() {
     ? 'bg-[#171918] border-[#39423D] text-[#E6E2DC] placeholder-[#6B736E] focus:border-[#6B8E7B]'
     : 'bg-[#FAF8F4] border-[#DCD6C9] text-[#2D312E] placeholder-[#9BA09B] focus:border-[#6B8E7B]';
 
-  const latestVersion = versions[0]?.version || 'v2.0.0';
+  const latestVersion = versions[0]?.version || 'v2.1.0';
 
+  // RBAC 導覽列：所有角色（含訪客與好友）皆可直接進入「我的習慣」；「系統後台」僅限站長 (admin)
   const navItems = [
     { id: 'today', label: '今日打卡', icon: CheckCircle2 },
     { id: 'archive', label: '打卡存檔', icon: Archive, badge: stats.recordedDaysCount },
+    { id: 'habits', label: '我的習慣', icon: SlidersHorizontal },
     { id: 'rewards', label: '獎章與兌換', icon: Trophy },
-    { id: 'admin', label: '後台管理', icon: Settings },
+    ...(isAdminRole ? [{ id: 'admin', label: '系統後台', icon: ShieldCheck }] : []),
   ];
 
   const reflectionValues = activeLog.reflection || EMPTY_REFLECTION;
@@ -1449,7 +1688,7 @@ export default function App() {
           桌機版左側固定導覽欄 (RWD: md 以上顯示)
           ========================================== */}
       <aside className={`hidden md:flex md:w-64 md:flex-col md:fixed md:inset-y-0 border-r ${card}`}>
-        <div className="p-6 flex items-center gap-3 border-b border-inherit">
+        <div className="p-5 flex items-center gap-3 border-b border-inherit">
           <BrandLogo className="w-10 h-10 text-[#6B8E7B] shrink-0" />
           <div className="min-w-0">
             <h1 className="font-bold text-base tracking-tight truncate">微習慣飛輪</h1>
@@ -1484,7 +1723,7 @@ export default function App() {
         </div>
 
         {/* 導覽選單 */}
-        <nav className="flex-1 p-4 space-y-1.5" aria-label="主導覽選單">
+        <nav className="flex-1 p-4 space-y-1.5 overflow-y-auto" aria-label="主導覽選單">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -1517,39 +1756,91 @@ export default function App() {
           })}
         </nav>
 
-        {/* 底部同步狀態、本機備份提醒與護眼切換（P2 預留） */}
+        {/* 底部 RBAC 帳號身分、雲端同步與護眼切換 */}
         <div className="p-4 border-t border-inherit space-y-2.5">
-          <div className={`flex items-center justify-between text-[11px] px-1 ${subText}`}>
-            <span>版本 {latestVersion}</span>
-            <span className="inline-flex items-center gap-1">
-              {isFirebaseConfigured && user?.mode === 'firebase' ? (
-                <>
-                  <Cloud className="w-3 h-3 text-[#6B8E7B]" /> 雲端同步中
-                </>
-              ) : (
-                <>
-                  <HardDrive className="w-3 h-3 text-[#D99B66]" /> 本機儲存
-                </>
+          {cfUser ? (
+            <div className={`p-3 rounded-xl border space-y-2 ${darkMode ? 'bg-[#171918]/70 border-[#313834]' : 'bg-[#FAF8F4] border-[#E4DFD5]'}`}>
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-bold truncate">{cfUser.name}</span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[#6B8E7B]/15 text-[#6B8E7B] font-semibold shrink-0">
+                      {ROLE_LABELS[cfRole] || cfRole}
+                    </span>
+                  </div>
+                  <p className={`text-[11px] truncate ${subText}`}>{cfUser.email}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  title="登出"
+                  aria-label="登出帳號"
+                  className={`p-1.5 rounded-lg transition cursor-pointer shrink-0 ${subtleBg} hover:opacity-80`}
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {cfRole === ROLES.MEMBER && (
+                <form onSubmit={handleRedeemInvite} className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={inviteInput}
+                    onChange={(e) => setInviteInput(e.target.value)}
+                    placeholder="輸入好友邀請碼"
+                    aria-label="輸入好友邀請碼"
+                    className={`min-w-0 flex-1 px-2 py-1 rounded-lg border text-[11px] outline-none ${inputCls}`}
+                  />
+                  <button
+                    type="submit"
+                    disabled={redeemingInvite || !inviteInput.trim()}
+                    className="px-2 py-1 rounded-lg bg-[#D99B66] text-white text-[11px] font-semibold cursor-pointer hover:opacity-90 disabled:opacity-50"
+                  >
+                    升級
+                  </button>
+                </form>
               )}
-            </span>
-          </div>
+            </div>
+          ) : (
+            <div className={`p-3 rounded-xl border space-y-2 ${darkMode ? 'bg-[#171918]/70 border-[#313834]' : 'bg-[#FAF8F4] border-[#E4DFD5]'}`}>
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold flex items-center gap-1">
+                  <HardDrive className="w-3.5 h-3.5 text-[#D99B66]" /> 訪客模式
+                </span>
+                <span className={`text-[10px] ${subText}`}>本機存檔 · {latestVersion}</span>
+              </div>
+              {cfOauthConfigured ? (
+                <button
+                  type="button"
+                  onClick={handleCfGoogleLogin}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#6B8E7B] text-white text-xs font-semibold hover:opacity-90 transition cursor-pointer"
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  Google 登入同步雲端
+                </button>
+              ) : (
+                <p className={`text-[11px] leading-snug ${subText}`}>
+                  免登入即可自訂習慣；{cfApiAvailable ? '待設定 Google OAuth 後啟用雲端同步。' : '資料安全存於本機。'}
+                </p>
+              )}
+            </div>
+          )}
 
-          {!isFirebaseConfigured && stats.recordedDaysCount > 0 && (
+          {!isCloudD1Mode && stats.recordedDaysCount > 0 && (
             <button
               type="button"
               onClick={handleExportJson}
               className={`w-full flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-medium transition cursor-pointer ${subtleBg} ${subText} hover:opacity-85`}
-              title="未設定雲端同步時，建議定期下載 JSON 備份"
+              title="本機模式建議定期下載 JSON 備份"
             >
               <Download className="w-3 h-3 text-[#D99B66]" />
-              本機模式 · 點此快速備份 JSON
+              快速下載 JSON 備份
             </button>
           )}
 
           <button
             type="button"
             onClick={() => setDarkMode(!darkMode)}
-            className={`w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border text-sm transition cursor-pointer ${card} hover:opacity-80`}
+            className={`w-full flex items-center justify-center gap-2 px-4 py-2 rounded-xl border text-xs sm:text-sm transition cursor-pointer ${card} hover:opacity-80`}
           >
             {darkMode ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-[#6B8E7B]" />}
             {darkMode ? '日間柔和模式' : '夜間護眼模式'}
@@ -1570,6 +1861,9 @@ export default function App() {
           <div className="min-w-0">
             <div className="font-bold text-sm leading-tight truncate flex items-center gap-1.5">
               <span>微習慣飛輪</span>
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[#6B8E7B]/15 text-[#6B8E7B] font-semibold">
+                {ROLE_LABELS[cfRole] || '訪客'}
+              </span>
               <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[#6D8A9E]/15 text-[#5A788C] dark:text-[#9EC0D6] font-semibold">
                 🛡️ {userMeta.freezesRemaining}
               </span>
@@ -1579,14 +1873,36 @@ export default function App() {
             </div>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => setDarkMode(!darkMode)}
-          aria-label="切換護眼模式"
-          className={`p-2 rounded-xl border transition cursor-pointer shrink-0 ${card}`}
-        >
-          {darkMode ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-[#6B8E7B]" />}
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {!cfUser && cfOauthConfigured && (
+            <button
+              type="button"
+              onClick={handleCfGoogleLogin}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#6B8E7B] text-white text-xs font-semibold cursor-pointer"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              登入
+            </button>
+          )}
+          {cfUser && (
+            <button
+              type="button"
+              onClick={handleLogout}
+              aria-label="登出帳號"
+              className={`p-2 rounded-xl border transition cursor-pointer ${card}`}
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setDarkMode(!darkMode)}
+            aria-label="切換護眼模式"
+            className={`p-2 rounded-xl border transition cursor-pointer ${card}`}
+          >
+            {darkMode ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-[#6B8E7B]" />}
+          </button>
+        </div>
       </header>
 
       {/* ==========================================
@@ -1594,6 +1910,55 @@ export default function App() {
           ========================================== */}
       <main className="flex-1 md:ml-64 pb-24 md:pb-12 min-w-0">
         <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
+          {/* 收到好友邀請碼提示列 */}
+          {pendingInvite && !cfUser && (
+            <div className="p-4 rounded-2xl bg-[#6B8E7B]/15 border border-[#6B8E7B]/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs sm:text-sm">
+              <span className="flex items-center gap-2 font-medium text-[#6B8E7B]">
+                <KeyRound className="w-4 h-4 shrink-0" />
+                您收到好友邀請碼 <strong className="font-mono">{pendingInvite}</strong>！
+                {cfOauthConfigured
+                  ? '以 Google 登入即可立即升級為「受邀好友」並開啟 Cloudflare D1 雲端同步。'
+                  : '您可先於「我的習慣」自訂習慣，待 Google OAuth 啟用後即可完成雲端綁定。'}
+              </span>
+              {cfOauthConfigured && (
+                <button
+                  type="button"
+                  onClick={handleCfGoogleLogin}
+                  className="px-3.5 py-2 rounded-xl bg-[#6B8E7B] text-white text-xs font-semibold hover:opacity-90 transition cursor-pointer shrink-0"
+                >
+                  使用 Google 接受邀請
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* 本機訪客資料合併至 Cloudflare D1 提示列 */}
+          {guestMigrationBanner && isCloudD1Mode && (
+            <div className="p-4 rounded-2xl bg-[#D99B66]/15 border border-[#D99B66]/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs sm:text-sm">
+              <span className="flex items-center gap-2 font-medium">
+                <UploadCloud className="w-4 h-4 text-[#D99B66] shrink-0" />
+                偵測到本機尚有 <strong>{guestMigrationBanner.dayCount}</strong> 天訪客打卡紀錄，是否合併匯入 Cloudflare D1 雲端帳號？
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={migratingGuest}
+                  onClick={handleMigrateGuestToCloud}
+                  className="px-3.5 py-1.5 rounded-xl bg-[#6B8E7B] text-white text-xs font-semibold hover:opacity-90 cursor-pointer"
+                >
+                  {migratingGuest ? '匯入中...' : '合併匯入雲端'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDismissGuestMigration}
+                  className={`px-3 py-1.5 rounded-xl text-xs cursor-pointer ${subtleBg} ${subText}`}
+                >
+                  略過
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* 本機儲存空間異常提示 */}
           {storageError && (
             <div className="p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-500 text-xs sm:text-sm flex items-center justify-between gap-3">
@@ -2488,292 +2853,180 @@ export default function App() {
           )}
 
           {/* ----------------------------------------
-              分頁 4：後台管理 (/admin)
+              分頁 4：我的習慣與設定 (/habits) — 全角色免登入開放！
               ---------------------------------------- */}
-          {activeTab === 'admin' && (
+          {activeTab === 'habits' && (
             <>
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
                 <div>
-                  <h2 className="text-2xl font-bold tracking-tight">後台管理中心</h2>
-                  <p className={`text-sm mt-1 ${subText}`}>儀表板數據、習慣與獎勵設定，以及版本更新記錄。</p>
+                  <h2 className="text-2xl font-bold tracking-tight">我的習慣與設定</h2>
+                  <p className={`text-sm mt-1 ${subText}`}>
+                    訪客與好友皆可自由新增、調整與封存自己的微習慣、設定獎勵與檢視個人 14 天飛輪曲線。
+                  </p>
                 </div>
-                {user ? (
-                  <div className={`px-3.5 py-2 rounded-xl border flex items-center gap-3 self-start sm:self-auto ${card}`}>
-                    <div className="text-right">
-                      <div className="text-xs font-semibold flex items-center justify-end gap-1.5">
-                        {user.name}
-                        <span
-                          className={`text-[10px] px-1.5 py-0.5 rounded-full ${
-                            user.mode === 'firebase'
-                              ? 'bg-[#6B8E7B]/15 text-[#6B8E7B]'
-                              : 'bg-[#D99B66]/15 text-[#D99B66]'
-                          }`}
-                        >
-                          {user.mode === 'firebase' ? 'Google 雲端' : '示範模式'}
-                        </span>
-                      </div>
-                      <div className={`text-[11px] ${subText}`}>{user.email}</div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleLogout}
-                      title="登出"
-                      aria-label="登出後台"
-                      className={`p-2 rounded-lg transition cursor-pointer ${subtleBg} hover:opacity-80`}
-                    >
-                      <LogOut className="w-4 h-4" />
-                    </button>
-                  </div>
-                ) : null}
+                <span
+                  className={`inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-full self-start sm:self-auto ${subtleBg} ${subText}`}
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-[#6B8E7B]" />
+                  {ROLE_LABELS[cfRole] || '訪客'}額度：已啟用 {activeHabits.length} / {roleLimits.maxActiveHabits} 項
+                </span>
               </div>
 
-              {!user ? (
-                <section className={`p-8 sm:p-12 rounded-2xl border text-center space-y-4 ${card}`}>
-                  <div className="w-14 h-14 mx-auto rounded-2xl bg-[#6B8E7B]/15 text-[#6B8E7B] flex items-center justify-center">
-                    <ShieldCheck className="w-7 h-7" />
-                  </div>
-                  <div className="max-w-md mx-auto">
-                    <h3 className="text-lg font-bold">登入以管理微習慣飛輪</h3>
-                    <p className={`text-xs sm:text-sm mt-1.5 leading-relaxed ${subText}`}>
-                      {isFirebaseConfigured
-                        ? '已偵測到 Firebase 設定，點擊下方按鈕以 Google 帳號安全登入並同步雲端資料。'
-                        : '目前尚未設定 Firebase .env，可使用本機示範模式體驗完整後台管理、參數設定與版本更新記錄。'}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleGoogleLogin}
-                    disabled={authLoading}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#6B8E7B] text-white text-sm font-semibold hover:opacity-90 transition cursor-pointer"
-                  >
-                    <LogIn className="w-4 h-4" />
-                    {authLoading ? '登入中...' : isFirebaseConfigured ? '使用 Google 帳號登入' : '以 Google 示範帳號登入'}
-                  </button>
-                </section>
-              ) : (
-                <>
-                  <div className={`inline-flex flex-wrap p-1 rounded-xl border gap-1 ${card}`}>
-                    {[
-                      { id: 'dashboard', label: '數據儀表板', icon: BarChart3 },
-                      { id: 'settings', label: '參數與獎勵', icon: Settings },
-                      { id: 'changelog', label: '版本更新記錄', icon: GitBranch },
-                    ].map((t) => {
-                      const Icon = t.icon;
-                      const active = adminSubTab === t.id;
-                      return (
-                        <button
-                          key={t.id}
-                          type="button"
-                          onClick={() => setAdminSubTab(t.id)}
-                          className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs sm:text-sm font-medium transition cursor-pointer ${
-                            active ? 'bg-[#6B8E7B] text-white' : `${subText} hover:opacity-80`
-                          }`}
-                        >
-                          <Icon className="w-4 h-4" />
-                          {t.label}
-                        </button>
-                      );
-                    })}
-                  </div>
+              <div className={`inline-flex flex-wrap p-1 rounded-xl border gap-1 ${card}`}>
+                {[
+                  { id: 'settings', label: '習慣與獎勵設定', icon: Settings },
+                  { id: 'dashboard', label: '個人 14 天曲線', icon: BarChart3 },
+                ].map((t) => {
+                  const Icon = t.icon;
+                  const active = habitsSubTab === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setHabitsSubTab(t.id)}
+                      className={`flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium transition cursor-pointer ${
+                        active ? 'bg-[#6B8E7B] text-white' : `${subText} hover:opacity-80`
+                      }`}
+                    >
+                      <Icon className="w-4 h-4" />
+                      {t.label}
+                    </button>
+                  );
+                })}
+              </div>
 
-                  {/* 子分頁 1：微習慣儀表板 */}
-                  {adminSubTab === 'dashboard' && (
-                    <div className="space-y-4">
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                        <div className={`p-4 rounded-2xl border ${card}`}>
-                          <p className={`text-xs ${subText}`}>累計總 XP</p>
-                          <p className="text-2xl font-bold mt-1 text-[#6B8E7B]">{stats.totalXp}</p>
-                        </div>
-                        <div className={`p-4 rounded-2xl border ${card}`}>
-                          <p className={`text-xs ${subText}`}>總打卡次數</p>
-                          <p className="text-2xl font-bold mt-1">{stats.totalCheckins}</p>
-                        </div>
-                        <div className={`p-4 rounded-2xl border ${card}`}>
-                          <p className={`text-xs ${subText}`}>不連斷天數</p>
-                          <p className="text-2xl font-bold mt-1 text-[#D99B66]">{stats.flywheelStreak}</p>
-                        </div>
-                        <div className={`p-4 rounded-2xl border ${card}`}>
-                          <p className={`text-xs ${subText}`}>飛輪護盾</p>
-                          <p className="text-2xl font-bold mt-1 text-[#6D8A9E]">🛡️ {userMeta.freezesRemaining}</p>
-                        </div>
-                      </div>
+              {habitsSubTab === 'settings' && (
+                <AdminSettingsPanel
+                  habits={habits}
+                  rewards={rewards}
+                  badges={badges}
+                  userMeta={userMeta}
+                  lastAutoSavedAt={lastAutoSavedAt}
+                  darkMode={darkMode}
+                  card={card}
+                  subtleBg={subtleBg}
+                  subText={subText}
+                  inputCls={inputCls}
+                  onUpdateWakeTarget={handleUpdateWakeTarget}
+                  onToggleAutoCheckReflection={handleToggleAutoCheckReflection}
+                  onToggleCelebrationSound={handleToggleCelebrationSound}
+                  onSetPauseUntil={handleSetPauseUntil}
+                  onClearPause={handleClearPause}
+                  onReopenOnboarding={() => setManualOnboardingOpen(true)}
+                  onUpdateHabit={handleUpdateHabit}
+                  onAddHabit={handleAddHabit}
+                  onToggleArchiveHabit={handleToggleArchiveHabit}
+                  onAddReward={handleAddReward}
+                  onUpdateReward={handleUpdateReward}
+                  onDeleteReward={handleDeleteReward}
+                  onAddBadge={handleAddBadge}
+                  onUpdateBadge={handleUpdateBadge}
+                  onDeleteBadge={handleDeleteBadge}
+                  onExportJson={handleExportJson}
+                  onExportCsv={handleExportCsv}
+                  onImportBackup={handleImportBackup}
+                  onResetDemoData={handleResetDemoData}
+                />
+              )}
 
-                      <div className={`p-5 rounded-2xl border ${card}`}>
-                        <h3 className="font-bold text-sm mb-4">近 14 天 XP 飛輪統計</h3>
-                        <div className="h-64 w-full">
-                          <ResponsiveContainer width="100%" height="100%">
-                            <BarChart data={stats.chartData}>
-                              <CartesianGrid strokeDasharray="3 3" stroke={darkMode ? '#313834' : '#E4DFD5'} vertical={false} />
-                              <XAxis dataKey="date" tick={{ fontSize: 11, fill: darkMode ? '#9BA39D' : '#6B706C' }} />
-                              <YAxis tick={{ fontSize: 11, fill: darkMode ? '#9BA39D' : '#6B706C' }} />
-                              <Tooltip
-                                contentStyle={{
-                                  backgroundColor: darkMode ? '#212523' : '#FFFFFF',
-                                  borderColor: darkMode ? '#313834' : '#E4DFD5',
-                                  borderRadius: '12px',
-                                  fontSize: '12px',
-                                }}
-                              />
-                              <Bar dataKey="xp" name="獲得 XP" fill="#6B8E7B" radius={[6, 6, 0, 0]} />
-                            </BarChart>
-                          </ResponsiveContainer>
-                        </div>
-                      </div>
+              {habitsSubTab === 'dashboard' && (
+                <div className="space-y-4">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <div className={`p-4 rounded-2xl border ${card}`}>
+                      <p className={`text-xs ${subText}`}>累計總 XP</p>
+                      <p className="text-2xl font-bold mt-1 text-[#6B8E7B]">{stats.totalXp}</p>
                     </div>
-                  )}
+                    <div className={`p-4 rounded-2xl border ${card}`}>
+                      <p className={`text-xs ${subText}`}>總打卡次數</p>
+                      <p className="text-2xl font-bold mt-1">{stats.totalCheckins}</p>
+                    </div>
+                    <div className={`p-4 rounded-2xl border ${card}`}>
+                      <p className={`text-xs ${subText}`}>不連斷天數</p>
+                      <p className="text-2xl font-bold mt-1 text-[#D99B66]">{stats.flywheelStreak}</p>
+                    </div>
+                    <div className={`p-4 rounded-2xl border ${card}`}>
+                      <p className={`text-xs ${subText}`}>飛輪護盾</p>
+                      <p className="text-2xl font-bold mt-1 text-[#6D8A9E]">🛡️ {userMeta.freezesRemaining}</p>
+                    </div>
+                  </div>
 
-                  {/* 子分頁 2：參數與獎勵設定 + 資料管理 */}
-                  {adminSubTab === 'settings' && (
-                    <AdminSettingsPanel
-                      habits={habits}
-                      rewards={rewards}
-                      badges={badges}
-                      userMeta={userMeta}
-                      lastAutoSavedAt={lastAutoSavedAt}
-                      darkMode={darkMode}
-                      card={card}
-                      subtleBg={subtleBg}
-                      subText={subText}
-                      inputCls={inputCls}
-                      onUpdateWakeTarget={handleUpdateWakeTarget}
-                      onToggleAutoCheckReflection={handleToggleAutoCheckReflection}
-                      onToggleCelebrationSound={handleToggleCelebrationSound}
-                      onSetPauseUntil={handleSetPauseUntil}
-                      onClearPause={handleClearPause}
-                      onReopenOnboarding={() => setManualOnboardingOpen(true)}
-                      onUpdateHabit={handleUpdateHabit}
-                      onAddHabit={handleAddHabit}
-                      onToggleArchiveHabit={handleToggleArchiveHabit}
-                      onAddReward={handleAddReward}
-                      onUpdateReward={handleUpdateReward}
-                      onDeleteReward={handleDeleteReward}
-                      onAddBadge={handleAddBadge}
-                      onUpdateBadge={handleUpdateBadge}
-                      onDeleteBadge={handleDeleteBadge}
-                      onExportJson={handleExportJson}
-                      onExportCsv={handleExportCsv}
-                      onImportBackup={handleImportBackup}
-                      onResetDemoData={handleResetDemoData}
-                    />
-                  )}
-
-                  {/* 子分頁 3：版本更新記錄 (Version Bump / Changelog) */}
-                  {adminSubTab === 'changelog' && (
-                    <div className="space-y-5">
-                      <section className={`p-5 rounded-2xl border space-y-4 ${card}`}>
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                          <div>
-                            <h3 className="font-bold text-base flex items-center gap-2 flex-wrap">
-                              <span>版本更新發布 (Version Bump)</span>
-                              <span className="text-xs px-2 py-0.5 rounded-full bg-[#6B8E7B]/15 text-[#6B8E7B]">
-                                目前 {latestVersion}
-                              </span>
-                            </h3>
-                            <p className={`text-xs mt-1 ${subText}`}>
-                              已預先備妥 v2.0.0 更新說明草稿，確認無誤後點擊「Major 升版」即可發布並寫入時間軸。
-                            </p>
-                          </div>
-                          <span className={`inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full self-start sm:self-auto ${subtleBg} ${subText}`}>
-                            {versionSyncMode === 'firebase' ? (
-                              <>
-                                <Cloud className="w-3.5 h-3.5 text-[#6B8E7B]" /> Firestore app_versions
-                              </>
-                            ) : (
-                              <>
-                                <HardDrive className="w-3.5 h-3.5 text-[#D99B66]" /> localStorage 備援
-                              </>
-                            )}
-                          </span>
-                        </div>
-
-                        <div>
-                          <div className="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
-                            <label htmlFor="version-bump-note" className="text-xs font-semibold">
-                              版本更新說明（已預載 v2.0.0 發布草稿，可自由修改）
-                            </label>
-                            {bumpNote !== V2_RELEASE_DRAFT_NOTE && (
-                              <button
-                                type="button"
-                                onClick={() => setBumpNote(V2_RELEASE_DRAFT_NOTE)}
-                                className="text-[11px] text-[#6B8E7B] font-semibold hover:underline cursor-pointer"
-                              >
-                                載入 v2.0.0 更新說明草稿
-                              </button>
-                            )}
-                          </div>
-                          <textarea
-                            id="version-bump-note"
-                            rows={4}
-                            value={bumpNote}
-                            onChange={(e) => setBumpNote(e.target.value)}
-                            placeholder="請輸入這次版本的更新內容..."
-                            className={`w-full px-3.5 py-2.5 rounded-xl border text-sm outline-none resize-y leading-relaxed ${inputCls}`}
+                  <div className={`p-5 rounded-2xl border ${card}`}>
+                    <h3 className="font-bold text-sm mb-4">近 14 天個人 XP 飛輪統計</h3>
+                    <div className="h-64 w-full">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={stats.chartData}>
+                          <CartesianGrid strokeDasharray="3 3" stroke={darkMode ? '#313834' : '#E4DFD5'} vertical={false} />
+                          <XAxis dataKey="date" tick={{ fontSize: 11, fill: darkMode ? '#9BA39D' : '#6B706C' }} />
+                          <YAxis tick={{ fontSize: 11, fill: darkMode ? '#9BA39D' : '#6B706C' }} />
+                          <Tooltip
+                            contentStyle={{
+                              backgroundColor: darkMode ? '#212523' : '#FFFFFF',
+                              borderColor: darkMode ? '#313834' : '#E4DFD5',
+                              borderRadius: '12px',
+                              fontSize: '12px',
+                            }}
                           />
-                        </div>
-
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                          {[
-                            { type: 'Major', desc: '重大架構改版（推薦發布 v2.0.0）', cls: 'bg-rose-600/90 hover:bg-rose-600 text-white' },
-                            { type: 'Minor', desc: '新增功能模組', cls: 'bg-[#6B8E7B] hover:opacity-90 text-white' },
-                            { type: 'Patch', desc: '修復與微調', cls: 'bg-[#D99B66] hover:opacity-90 text-white' },
-                          ].map((btn) => (
-                            <button
-                              key={btn.type}
-                              type="button"
-                              onClick={() => handleBumpVersion(btn.type)}
-                              className={`p-3 rounded-xl text-left transition cursor-pointer ${btn.cls}`}
-                            >
-                              <div className="flex items-center justify-between">
-                                <span className="font-bold text-sm">{btn.type} 升版</span>
-                                <span className="text-xs opacity-90 font-mono">{bumpSemver(latestVersion, btn.type)}</span>
-                              </div>
-                              <p className="text-[11px] opacity-85 mt-0.5">{btn.desc}</p>
-                            </button>
-                          ))}
-                        </div>
-                      </section>
-
-                      {/* 歷史版本時間軸 */}
-                      <section className={`p-5 rounded-2xl border space-y-4 ${card}`}>
-                        <h3 className="font-bold text-base flex items-center gap-2">
-                          <History className="w-4 h-4 text-[#6B8E7B]" />
-                          歷史版本時間軸
-                        </h3>
-                        <div className="relative pl-5 space-y-5 before:content-[''] before:absolute before:left-[7px] before:top-2 before:bottom-2 before:w-[2px] before:bg-[#6B8E7B]/25">
-                          {versions.map((v, idx) => (
-                            <div key={v.id} className="relative">
-                              <span
-                                className={`absolute -left-5 top-1.5 w-3.5 h-3.5 rounded-full border-2 ${
-                                  idx === 0
-                                    ? 'bg-[#6B8E7B] border-[#6B8E7B]'
-                                    : `${darkMode ? 'bg-[#212523]' : 'bg-white'} border-[#6B8E7B]/60`
-                                }`}
-                              />
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-bold font-mono text-sm">{v.version}</span>
-                                <span
-                                  className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
-                                    v.type === 'Major'
-                                      ? 'bg-rose-500/15 text-rose-500'
-                                      : v.type === 'Minor'
-                                      ? 'bg-[#6B8E7B]/15 text-[#6B8E7B]'
-                                      : 'bg-[#D99B66]/15 text-[#D99B66]'
-                                  }`}
-                                >
-                                  {v.type}
-                                </span>
-                                <span className={`text-xs ${subText}`}>{v.date}</span>
-                              </div>
-                              <p className={`text-sm mt-1 leading-relaxed break-words ${subText}`}>{v.note}</p>
-                            </div>
-                          ))}
-                        </div>
-                      </section>
+                          <Bar dataKey="xp" name="獲得 XP" fill="#6B8E7B" radius={[6, 6, 0, 0]} />
+                        </BarChart>
+                      </ResponsiveContainer>
                     </div>
-                  )}
-                </>
+                  </div>
+                </div>
               )}
             </>
+          )}
+
+          {/* ----------------------------------------
+              分頁 5：系統後台 (/admin) — 嚴格 RBAC 限制僅 admin 存取
+              ---------------------------------------- */}
+          {activeTab === 'admin' && (
+            isAdminRole ? (
+              <AdminTab
+                currentUser={cfUser}
+                versions={versions}
+                latestVersion={latestVersion}
+                currentDate={currentDate}
+                darkMode={darkMode}
+                card={card}
+                subtleBg={subtleBg}
+                subText={subText}
+                inputCls={inputCls}
+                onVersionPublished={(entry) => setVersions((prev) => [entry, ...prev])}
+                onToast={showToast}
+              />
+            ) : (
+              <section className={`p-8 sm:p-12 rounded-2xl border text-center space-y-4 ${card}`}>
+                <div className="w-14 h-14 mx-auto rounded-2xl bg-[#6B8E7B]/15 text-[#6B8E7B] flex items-center justify-center">
+                  <ShieldCheck className="w-7 h-7" />
+                </div>
+                <div className="max-w-md mx-auto">
+                  <h3 className="text-lg font-bold">系統後台僅限站長存取</h3>
+                  <p className={`text-xs sm:text-sm mt-1.5 leading-relaxed ${subText}`}>
+                    若您要新增或調整自己的微習慣、獎勵與 14 天曲線，無需管理員權限，請直接前往「我的習慣」分頁即可立即使用。
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => navigateToTab('habits')}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#6B8E7B] text-white text-sm font-semibold hover:opacity-90 transition cursor-pointer"
+                  >
+                    <SlidersHorizontal className="w-4 h-4" />
+                    前往「我的習慣」
+                  </button>
+                  {!cfUser && cfOauthConfigured && (
+                    <button
+                      type="button"
+                      onClick={handleCfGoogleLogin}
+                      className={`inline-flex items-center gap-2 px-5 py-2.5 rounded-xl border text-sm font-semibold transition cursor-pointer ${card} hover:opacity-80`}
+                    >
+                      <LogIn className="w-4 h-4 text-[#6B8E7B]" />
+                      以站長 Google 帳號登入
+                    </button>
+                  )}
+                </div>
+              </section>
+            )
           )}
         </div>
       </main>
@@ -2783,7 +3036,9 @@ export default function App() {
           ========================================== */}
       <nav
         aria-label="行動版底部導覽列"
-        className={`md:hidden fixed bottom-0 inset-x-0 z-30 border-t backdrop-blur-md grid grid-cols-4 pb-[env(safe-area-inset-bottom)] ${
+        className={`md:hidden fixed bottom-0 inset-x-0 z-30 border-t backdrop-blur-md grid ${
+          isAdminRole ? 'grid-cols-5' : 'grid-cols-4'
+        } pb-[env(safe-area-inset-bottom)] ${
           darkMode ? 'bg-[#212523]/95 border-[#313834]' : 'bg-white/95 border-[#E4DFD5]'
         }`}
       >

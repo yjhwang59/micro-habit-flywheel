@@ -166,7 +166,12 @@ export default function ArchiveTab({
         <span
           className={`inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-full self-start sm:self-auto ${subtleBg} ${subText}`}
         >
-          {logSyncMode === 'firebase' && canCloudSync ? (
+          {logSyncMode === 'd1' ? (
+            <>
+              <Cloud className="w-3.5 h-3.5 text-[#6B8E7B]" />
+              Cloudflare D1 雲端同步
+            </>
+          ) : logSyncMode === 'firebase' && canCloudSync ? (
             <>
               <Cloud className="w-3.5 h-3.5 text-[#6B8E7B]" />
               雲端 + 本機雙重存檔

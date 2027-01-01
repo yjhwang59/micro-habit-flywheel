@@ -217,6 +217,13 @@ export const V2_CHANGELOG_NOTE =
 
 export const DEFAULT_VERSIONS_V2: VersionEntry[] = [
   {
+    id: 'v-init-7',
+    version: 'v2.1.0',
+    type: 'Minor',
+    note: '導入前後台 RBAC 權限架構（訪客／會員／受邀好友／站長）與 Cloudflare D1 雲端同步：開放訪客與好友免登入於「我的習慣」自訂 Habit，並新增 Google OAuth 2.0 登入、好友邀請碼、訪客資料合併與站長系統後台',
+    date: '2027-01-01',
+  },
+  {
     id: 'v-init-6',
     version: 'v2.0.0',
     type: 'Major',

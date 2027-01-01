@@ -1,10 +1,14 @@
 {
-  // Cloudflare Workers Static Assets 設定（線上網域：https://habit.aidc.work）
+  // Cloudflare Workers Full-Stack (API + Static Assets + D1) 設定
+  // 線上網域：https://habit.aidc.work
   "name": "micro-habit-flywheel",
-  "compatibility_date": "2026-12-31",
+  "main": "worker/index.js",
+  "compatibility_date": "2027-01-01",
   "assets": {
     "directory": "./dist",
-    "not_found_handling": "single-page-application"
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
   },
   "routes": [
     {
@@ -12,6 +16,18 @@
       "custom_domain": true
     }
   ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "micro-habit-flywheel-db",
+      "database_id": "a4ecafc8-662e-4e60-8a67-6de853d76c44",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "ADMIN_EMAILS": "yjhwang59@gmail.com,service@drserv.com.tw",
+    "APP_ORIGIN": "https://habit.aidc.work"
+  },
   "observability": {
     "enabled": true,
     "traces": {
