@@ -13,7 +13,15 @@ import {
 } from 'recharts';
 import { signInWithPopup, signOut as firebaseSignOut, onAuthStateChanged } from 'firebase/auth';
 import { collection, addDoc, getDocs, query, orderBy, doc, setDoc, deleteDoc } from 'firebase/firestore';
-import { auth, db, googleProvider, isFirebaseConfigured } from './firebase';
+import {
+  auth,
+  db,
+  googleProvider,
+  isFirebaseConfigured,
+  isGooglePopupReady,
+  oauthFirebaseAuth,
+  oauthGoogleProvider,
+} from './firebase';
 import ArchiveTab from './components/ArchiveTab';
 import AdminSettingsPanel from './components/AdminSettingsPanel';
 import AdminTab from './components/AdminTab';
@@ -210,6 +218,8 @@ export default function App() {
   const [cfRole, setCfRole] = useState(ROLES.GUEST);
   const [cfUser, setCfUser] = useState(null);
   const [cfOauthConfigured, setCfOauthConfigured] = useState(false);
+  const [cfAuthMode, setCfAuthMode] = useState('none');
+  const [cfSigningIn, setCfSigningIn] = useState(false);
   const [cfApiAvailable, setCfApiAvailable] = useState(false);
   const [cfStateLoaded, setCfStateLoaded] = useState(false);
   const [pendingInvite, setPendingInvite] = useState('');
@@ -429,7 +439,11 @@ export default function App() {
 
       if (meRes.ok) {
         setCfApiAvailable(true);
-        setCfOauthConfigured(Boolean(meRes.data.oauthConfigured));
+        const mode = meRes.data.authMode || 'none';
+        setCfAuthMode(mode);
+        setCfOauthConfigured(
+          Boolean(meRes.data.oauthConfigured) && (mode !== 'firebase_popup' || isGooglePopupReady)
+        );
 
         if (meRes.data.suspended) {
           setCfRole(ROLES.GUEST);
@@ -1553,8 +1567,92 @@ export default function App() {
     setUser(null);
   };
 
-  const handleCfGoogleLogin = () => {
-    window.location.href = api.getGoogleLoginUrl(pendingInvite || inviteInput.trim());
+  const handleCfGoogleLogin = async () => {
+    const inviteCode = (pendingInvite || inviteInput.trim()).toUpperCase();
+
+    if (cfAuthMode === 'google_redirect') {
+      window.location.href = api.getGoogleLoginUrl(inviteCode);
+      return;
+    }
+
+    if (!isGooglePopupReady || !oauthFirebaseAuth || !oauthGoogleProvider) {
+      showToast('Google 登入設定尚未就緒，請重新整理頁面後再試', 2600);
+      return;
+    }
+
+    setCfSigningIn(true);
+    try {
+      const cred = await signInWithPopup(oauthFirebaseAuth, oauthGoogleProvider);
+      const idToken = await cred.user.getIdToken();
+      const sessRes = await api.createFirebaseSession({ idToken, inviteCode });
+
+      // 換發 Cloudflare Worker HttpOnly Session 後即可清除前端暫存憑證
+      firebaseSignOut(oauthFirebaseAuth).catch(() => {});
+
+      if (!sessRes.ok) {
+        showToast(sessRes.message || 'Google 雲端登入驗證失敗', 2800);
+        return;
+      }
+
+      const nextRole = sessRes.data.role || ROLES.MEMBER;
+      const nextUser = sessRes.data.user;
+      setCfRole(nextRole);
+      setCfUser(nextUser);
+      setLogSyncMode('d1');
+
+      if (sessRes.data.invited) {
+        setPendingInvite('');
+        setInviteInput('');
+      }
+
+      const v2Res = await api.getMyV2State();
+      if (v2Res.ok) {
+        if (v2Res.data?.state) {
+          const s = v2Res.data.state;
+          if (s.userMeta) setUserMeta((prev) => ({ ...prev, ...s.userMeta }));
+          if (Array.isArray(s.habits) && s.habits.length > 0) setHabits(s.habits);
+          if (s.logs && typeof s.logs === 'object') setLogs(s.logs);
+          if (Array.isArray(s.rewards)) setRewards(s.rewards);
+          if (Array.isArray(s.badges)) setBadges(s.badges);
+          if (Array.isArray(s.redemptions)) setRedemptions(s.redemptions);
+
+          const localLogs = loadState('mhf_logs', {});
+          const localDays = Object.entries(localLogs || {}).filter(
+            ([k, v]) => hasLogContent(v) && !s.logs?.[k]
+          ).length;
+          const dismissed = loadState(`mhf_guest_migrated_${nextUser.id}`, false);
+          if (!dismissed && localDays > 0) {
+            setGuestMigrationBanner({ dayCount: localDays });
+          }
+        } else {
+          // 首次登入雲端：自動將本機目前設定與打卡紀錄無損同步備份至 Cloudflare D1
+          await api.saveMyV2State({ userMeta, habits, logs, rewards, badges, redemptions });
+          saveState(`mhf_guest_migrated_${nextUser.id}`, true);
+        }
+        setCfStateLoaded(true);
+      }
+
+      if (sessRes.data.invited) {
+        showToast('歡迎加入！已以好友邀請碼升級並啟用 Cloudflare D1 雲端同步', 3200);
+      } else if (sessRes.data.inviteError) {
+        showToast(`登入成功（邀請碼未套用：${sessRes.data.inviteError}）`, 3200);
+      } else {
+        showToast(`歡迎回來，${nextUser.name}！已啟用 Cloudflare D1 雲端同步`, 2600);
+      }
+    } catch (err) {
+      const code = err?.code || '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        showToast('已取消 Google 登入', 2000);
+      } else if (code === 'auth/popup-blocked') {
+        showToast('瀏覽器阻擋了 Google 登入視窗，請允許彈跳視窗後再試一次', 3200);
+      } else if (code === 'auth/unauthorized-domain') {
+        showToast('網域授權剛生效中，請稍候約 60 秒並重新整理頁面再試', 3400);
+      } else {
+        showToast('Google 登入失敗，請稍後再試', 2600);
+      }
+    } finally {
+      setCfSigningIn(false);
+    }
   };
 
   const handleRedeemInvite = async (e) => {
@@ -1811,11 +1909,12 @@ export default function App() {
               {cfOauthConfigured ? (
                 <button
                   type="button"
+                  disabled={cfSigningIn}
                   onClick={handleCfGoogleLogin}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#6B8E7B] text-white text-xs font-semibold hover:opacity-90 transition cursor-pointer"
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#6B8E7B] text-white text-xs font-semibold hover:opacity-90 transition cursor-pointer disabled:opacity-60"
                 >
                   <LogIn className="w-3.5 h-3.5" />
-                  Google 登入同步雲端
+                  {cfSigningIn ? 'Google 登入中...' : 'Google 登入同步雲端'}
                 </button>
               ) : (
                 <p className={`text-[11px] leading-snug ${subText}`}>
@@ -1877,11 +1976,12 @@ export default function App() {
           {!cfUser && cfOauthConfigured && (
             <button
               type="button"
+              disabled={cfSigningIn}
               onClick={handleCfGoogleLogin}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#6B8E7B] text-white text-xs font-semibold cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#6B8E7B] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
             >
               <LogIn className="w-3.5 h-3.5" />
-              登入
+              {cfSigningIn ? '登入中' : '登入'}
             </button>
           )}
           {cfUser && (

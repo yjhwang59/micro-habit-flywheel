@@ -44,6 +44,8 @@ const requestJson = async (path, options = {}) => {
 export const api = {
   // 認證與角色
   getMe: () => requestJson('/api/auth/me'),
+  createFirebaseSession: (payload) =>
+    requestJson('/api/auth/firebase-session', { method: 'POST', body: payload }),
   logout: () => requestJson('/api/auth/logout', { method: 'POST' }),
   redeemInvite: (code) => requestJson('/api/auth/redeem-invite', { method: 'POST', body: { code } }),
   getGoogleLoginUrl: (inviteCode = '') => {

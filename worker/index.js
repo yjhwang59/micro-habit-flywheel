@@ -20,6 +20,7 @@ import {
   seedNewUserDefaults,
   writeAuditLog,
 } from './auth.js';
+import { verifyFirebaseIdToken } from './jwt.js';
 
 const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const ALLOWED_ICONS = new Set([
@@ -115,7 +116,10 @@ const requirePermission = (permission) => async (c, next) => {
 
 app.get('/api/auth/me', async (c) => {
   const actor = c.get('actor');
-  const oauthConfigured = Boolean(c.env.GOOGLE_CLIENT_ID && c.env.GOOGLE_CLIENT_SECRET);
+  const directOauth = Boolean(c.env.GOOGLE_CLIENT_ID && c.env.GOOGLE_CLIENT_SECRET);
+  const firebaseOauth = Boolean(c.env.FIREBASE_PROJECT_ID);
+  const oauthConfigured = directOauth || firebaseOauth;
+  const authMode = directOauth ? 'google_redirect' : firebaseOauth ? 'firebase_popup' : 'none';
   const authenticated = Boolean(actor.id && actor.user && actor.status !== 'suspended');
   const role = authenticated ? actor.role : ROLES.GUEST;
 
@@ -126,7 +130,92 @@ app.get('/api/auth/me', async (c) => {
     permissions: getRolePermissions(role),
     limits: getRoleLimits(role),
     oauthConfigured,
+    authMode,
     user: authenticated ? actor.user : null,
+  });
+});
+
+app.post('/api/auth/firebase-session', async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const verifyRes = await verifyFirebaseIdToken(body.idToken, c.env.FIREBASE_PROJECT_ID, {
+    fetch: c.env.JWKS_FETCH || fetch,
+  });
+
+  if (!verifyRes.ok) {
+    return c.json({ error: verifyRes.error, message: verifyRes.message }, 401);
+  }
+
+  const { email, name: displayName, picture: avatarUrl } = verifyRes.claims;
+  const adminEmails = parseAdminEmails(c.env.ADMIN_EMAILS);
+  const isAdminEmail = adminEmails.has(email);
+  const nowIso = new Date().toISOString();
+
+  const userRow = await c.env.DB.prepare('SELECT * FROM users WHERE email = ?').bind(email).first();
+  let userId;
+  let currentRole;
+  let wakeTarget = '05:40';
+  let shareStreak = false;
+
+  if (!userRow) {
+    userId = `usr_${randomHex(10)}`;
+    currentRole = isAdminEmail ? ROLES.ADMIN : ROLES.MEMBER;
+    await c.env.DB.prepare(
+      `INSERT INTO users (id, email, display_name, avatar_url, role, status, wake_target, share_streak, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'active', '05:40', 0, ?, ?)`
+    )
+      .bind(userId, email, displayName, avatarUrl, currentRole, nowIso, nowIso)
+      .run();
+    await seedNewUserDefaults(c.env.DB, userId);
+  } else {
+    if (userRow.status === 'suspended') {
+      return c.json({ error: 'ACCOUNT_SUSPENDED', message: '此帳號已被停用，請聯繫站長。' }, 403);
+    }
+    userId = userRow.id;
+    currentRole = isAdminEmail ? ROLES.ADMIN : userRow.role;
+    wakeTarget = userRow.wake_target || '05:40';
+    shareStreak = Boolean(userRow.share_streak);
+    await c.env.DB.prepare(
+      `UPDATE users SET display_name = ?, avatar_url = ?, role = ?, updated_at = ? WHERE id = ?`
+    )
+      .bind(displayName, avatarUrl, currentRole, nowIso, userId)
+      .run();
+  }
+
+  let invited = false;
+  let inviteError = null;
+  let finalRole = currentRole;
+  const rawInvite = String(body.inviteCode || '').trim().toUpperCase();
+  if (rawInvite) {
+    const inviteRes = await redeemInviteCode(c.env.DB, userId, currentRole, rawInvite);
+    if (inviteRes.ok) {
+      invited = true;
+      finalRole = inviteRes.role;
+    } else {
+      inviteError = inviteRes.error;
+    }
+  }
+
+  const { token } = await createUserSession(c.env.DB, userId);
+  const secure = isSecureRequest(c.req.url);
+  c.header('Set-Cookie', buildSessionCookie(token, secure));
+
+  return c.json({
+    ok: true,
+    invited,
+    inviteError,
+    role: finalRole,
+    permissions: getRolePermissions(finalRole),
+    limits: getRoleLimits(finalRole),
+    user: {
+      id: userId,
+      email,
+      name: displayName,
+      avatarUrl,
+      role: finalRole,
+      status: 'active',
+      wakeTarget,
+      shareStreak,
+    },
   });
 });
 
@@ -340,6 +429,10 @@ app.get('/api/templates', async (c) => {
 });
 
 app.get('/api/versions', async (c) => {
+  await c.env.DB.prepare(
+    `INSERT OR IGNORE INTO app_versions (id, version, bump_type, note, release_date, created_at)
+     VALUES ('v-init-8', 'v2.1.1', 'Patch', '正式啟用 Google OAuth 2.0 雲端登入：串接 Google 官方簽章驗證（RS256 JWKS）與 Cloudflare D1 HttpOnly Session，免手動設定 Secret 即可跨裝置雲端同步與兌換好友邀請連結', '2027-01-01', 1798787800000)`
+  ).run();
   const rows = await c.env.DB.prepare(
     'SELECT id, version, bump_type AS type, note, release_date AS date, created_at AS createdAt FROM app_versions ORDER BY created_at DESC LIMIT 50'
   ).all();

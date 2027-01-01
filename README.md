@@ -2,9 +2,9 @@
 
 以「每天小一點，飛輪不斷電」為核心理念的多角色微習慣追蹤與遊戲化全端應用，部署於 **Cloudflare Workers + Workers Static Assets + Cloudflare D1**（`https://habit.aidc.work`）。
 
-## 核心功能（v2.1.0）
+## 核心功能（v2.1.1）
 
-- **前後台 RBAC 權限與多角色隔離（方案 A：全 Cloudflare 原生）**
+- **前後台 RBAC 權限與多角色隔離（方案 A：全 Cloudflare 原生 + Google OAuth 2.0）**
   - **訪客（`guest`）**：免登入即可立即於「我的習慣（`/habits`）」自由新增、編輯、封存／啟用自己的微習慣（上限 8 項）、調整獎章與贈品、檢視 14 天個人飛輪曲線，資料優先保存於 `localStorage`（Local-First），登入後可一鍵合併匯入雲端。
   - **一般會員（`member`）**：透過 Google OAuth 2.0 登入即享 Cloudflare D1 多租戶資料隔離與跨裝置雲端同步（上限 10 項習慣），並支援隨時輸入好友邀請碼升級。
   - **受邀好友（`friend`）**：點擊站長產生的邀請連結（`/?invite=CODE`）或輸入邀請碼升級，享 30 項習慣額度與完整雲端同步。
@@ -29,19 +29,9 @@ npm run typecheck
 npm run build
 ```
 
-## Cloudflare Workers + D1 + Google OAuth 設定
+## Cloudflare Workers + D1 + Google OAuth 2.0 雲端登入架構
 
-本專案已綁定 Cloudflare D1（`micro-habit-flywheel-db`）並內建 SQL Migrations（`migrations/0001_init.sql`、`migrations/0002_v2_state.sql`）。
-
-若要啟用正式環境的 **Google OAuth 2.0 登入與雲端同步**，請於 Google Cloud Console 建立 OAuth 2.0 Web 用戶端並設定授權重新導向 URI：
-
-```text
-https://habit.aidc.work/api/auth/google/callback
-```
-
-接著在 Cloudflare Worker `micro-habit-flywheel` 的 **Settings → Variables and Secrets** 新增以下兩個 Secret：
-
-- `GOOGLE_CLIENT_ID`
-- `GOOGLE_CLIENT_SECRET`
-
-設定完成後，訪客與受邀好友即可直接點擊「Google 登入同步雲端」並自動將資料同步至 Cloudflare D1。
+本專案已正式啟用 **Google OAuth 2.0 雲端登入**：
+- 前端透過已授權 `habit.aidc.work` 網域的 Google Sign-In 彈跳視窗（`firebase-applet-config.json`）取得 Google 簽發的 OIDC ID Token。
+- 後端 Cloudflare Worker（`POST /api/auth/firebase-session`）使用原生 Web Crypto 向 Google 官方公鑰（JWKS RS256）驗證數位簽章，並簽發 `HttpOnly; Secure; SameSite=Lax` 的 Cloudflare D1 Session Cookie（無須存放任何 Client Secret）。
+- 所有使用者習慣、打卡存檔、邀請碼與權限角色 100% 儲存並隔離於 **Cloudflare D1**（`micro-habit-flywheel-db`）。

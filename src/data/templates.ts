@@ -217,6 +217,13 @@ export const V2_CHANGELOG_NOTE =
 
 export const DEFAULT_VERSIONS_V2: VersionEntry[] = [
   {
+    id: 'v-init-8',
+    version: 'v2.1.1',
+    type: 'Patch',
+    note: '正式啟用 Google OAuth 2.0 雲端登入：串接 Google 官方簽章驗證（RS256 JWKS）與 Cloudflare D1 HttpOnly Session，免手動設定 Secret 即可跨裝置雲端同步與兌換好友邀請連結',
+    date: '2027-01-01',
+  },
+  {
     id: 'v-init-7',
     version: 'v2.1.0',
     type: 'Minor',

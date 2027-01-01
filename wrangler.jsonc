@@ -26,7 +26,8 @@
   ],
   "vars": {
     "ADMIN_EMAILS": "yjhwang59@gmail.com,service@drserv.com.tw",
-    "APP_ORIGIN": "https://habit.aidc.work"
+    "APP_ORIGIN": "https://habit.aidc.work",
+    "FIREBASE_PROJECT_ID": "sustained-quill-43zd3"
   },
   "observability": {
     "enabled": true,
